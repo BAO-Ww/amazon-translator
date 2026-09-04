@@ -67,9 +67,9 @@ jobs:
             -srcfolder "AmazonTranslator.app" \
             -ov \
             -format UDZO \
-            "../AmazonTranslator-macOS-v2.8.1.dmg"
+            "../AmazonTranslator-macOS-v2.8.2.dmg"
 
-      - name: Upload DMG to Release v2.8.1
+      - name: Upload DMG to Release v2.8.2
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v2.8.1 "AmazonTranslator-macOS-v2.8.1.dmg" --clobber
+        run: gh release upload v2.8.2 "AmazonTranslator-macOS-v2.8.2.dmg" --clobber
