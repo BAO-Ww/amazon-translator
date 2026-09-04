@@ -41,12 +41,8 @@ def _post_polish(text: str) -> str:
     for pat, repl in _BRAND_PROTECT:
         out = pat.sub(repl, out)
     out = re.sub(r"\s+", " ", out).strip()
-    # MyMemory 有时返回 \u 转义残留
-    if "\\u" in out:
-        try:
-            out = out.encode("utf-8").decode("unicode_escape")
-        except Exception:
-            pass
+    # MyMemory 有时返回 \uXXXX 转义残留：只解码转义序列，避免把中文误作 latin-1 解码成乱码
+    out = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), out)
     return out
 
 

@@ -57,7 +57,7 @@ FONT_BIG  = (_FONT_UI, 14, "bold")
 FONT_MONO = (_FONT_MONO, 11)
 FONT_CHIP = (_FONT_UI, 10)
 
-APP_VERSION = "v2.8"
+APP_VERSION = "v2.8.5"
 
 
 # ===================== 资源路径 =====================
@@ -937,7 +937,7 @@ def _focus_existing_window():
         import ctypes
         user32 = ctypes.windll.user32
         SW_RESTORE = 9
-        hwnd = user32.FindWindowW(None, "亚马逊翻译")
+        hwnd = user32.FindWindowW(None, f"亚马逊翻译 · {APP_VERSION}")
         if hwnd:
             user32.ShowWindow(hwnd, SW_RESTORE)
             user32.SetForegroundWindow(hwnd)

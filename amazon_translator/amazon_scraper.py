@@ -24,7 +24,7 @@ _HEADERS = {
         "image/avif,image/webp,*/*;q=0.8"
     ),
     "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7",
-    "Accept-Encoding": "gzip, deflate, br",
+    "Accept-Encoding": "gzip, deflate",
     "Upgrade-Insecure-Requests": "1",
     "Sec-Fetch-Dest": "document",
     "Sec-Fetch-Mode": "navigate",
@@ -68,7 +68,10 @@ def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
     asin = extract_asin(url_or_asin)
     if not asin:
         raise ValueError("无法识别 ASIN，请检查链接格式或直接粘贴标题")
-    target = f"https://www.amazon.com/dp/{asin}"
+    # 保留原链接站点（US/UK/DE/FR/JP/CA...），裸 ASIN 默认美国站
+    m = re.search(r"(?:www\.|smile\.)?amazon\.([a-z]{2,3}(?:\.[a-z]{2})?)", url_or_asin, re.I)
+    tld = m.group(1).lower() if m else "com"
+    target = f"https://www.amazon.{tld}/dp/{asin}"
     try:
         r = requests.get(target, headers=_HEADERS, timeout=timeout)
     except requests.RequestException as e:

@@ -41,7 +41,7 @@ working works worked work
 making makes made make
 helping helps helped help
 using uses used use
-designed designing design-design
+designed designing
 recommended recommending recommend
 compatible compatibly
 perfect ideally ideal
@@ -51,8 +51,8 @@ strong strongly
 fast quick quickly
 slow slowly
 slim sleek thin
-heavy-duty heavyweight heavyweight
-light lightweight lightweight-lightweight
+heavyweight
+light lightweight
 portable compactable compact
 durable durably
 premium professionally professional
@@ -60,8 +60,6 @@ high-quality high quality
 sturdy
 multi-purpose multipurpose
 versatile
-ideal-perfect
-ideal-perfectly
 
 heavy duty
 person people men women kids adults baby child children infant toddler teen pet pets
@@ -208,7 +206,7 @@ medicine medicines
 vitamin vitamins
 supplement supplements
 pill pills
-tablet-tablets capsule capsules
+capsule capsules
 serum serums
 lotion lotions
 cream creams
@@ -240,14 +238,12 @@ amplifier amplifiers amplifying
 router routers
 modem modems
 antenna antennas
-fan-blade fan-blades
 impeller impellers
-diaphragm diaphragm
+diaphragm diaphragms
 
 tarp tarps tent tents
 backpack backpacks
-sleeping-bag sleeping-bags sleepingbag sleepingbag
-stove-stove
+sleepingbag
 compass compasses
 binocular binoculars
 flashlight flashlights
@@ -256,8 +252,6 @@ hammock hammocks
 thermos thermoses
 umbrella umbrellas
 
-charger-pad charging-pad
-power-bank power-banks
 powerbank powerbanks
 
 repair repairs repairing
@@ -266,7 +260,6 @@ replacement replacements
 connector connectors connecting
 
 extension extensions
-adapter-plug adapter-plugs
 
 shirt shirts t-shirt t-shirts tshirt
 pants pant jeans shorts
@@ -274,22 +267,17 @@ jacket jackets coat coats
 hoodie hoodies
 sweater sweaters
 sock socks stocking stockings
-scarf-scarf
 
 necklace necklaces earrings bracelet bracelets
 watch watches
 
-mount-bracket mount-brackets
 
-towel-rack towel-racks
-paper-towel paper-towels
 
 soap soaps shampoo conditioners conditioner
 toothbrush toothbrushes
 toothpaste
 floss
 
-fan-fan blade-blade impeller-impeller
 
 bottle bottles
 record records
@@ -309,7 +297,7 @@ diaper diapers
 pram prams
 strip strips stripping
 led rgb
-speaker speakers-speaker
+speaker
 
 guard guards guarding
 protector protectors protecting
