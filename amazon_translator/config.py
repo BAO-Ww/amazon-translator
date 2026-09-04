@@ -9,6 +9,12 @@ import json
 from pathlib import Path
 
 
+# 内置默认 API key（智谱 GLM-4-Flash 永久免费额度）。
+# 用户在本机 config.json 设置 api_key 后优先用本机的；没设置则 fallback 到这里，
+# 实现跨设备下载即用，无需每台电脑输入。GitHub repo 私有 + 智谱免费额度 = 风险可控。
+DEFAULT_API_KEY = 'eedf0a7a971d4a46823185dbabf8b04a.4AraKMykpsOerINf'
+
+
 def config_dir() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())
     d = Path(base) / "AmazonTranslator"
@@ -43,7 +49,10 @@ def save_config(cfg: dict):
 
 
 def get_api_key() -> str:
-    return str(load_config().get("api_key", "") or "").strip()
+    key = str(load_config().get("api_key", "") or "").strip()
+    if key:
+        return key
+    return DEFAULT_API_KEY.strip()
 
 
 def set_api_key(key: str):
