@@ -46,9 +46,9 @@ jobs:
 
       - name: Rename exe for release
         shell: bash
-        run: mv dist/AmazonTranslator.exe dist/AmazonTranslator-v2.8.2.exe
+        run: mv dist/AmazonTranslator.exe dist/AmazonTranslator-v2.8.3.exe
 
-      - name: Upload exe to Release v2.8.2
+      - name: Upload exe to Release v2.8.3
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v2.8.2 "dist/AmazonTranslator-v2.8.2.exe" --clobber
+        run: gh release upload v2.8.3 "dist/AmazonTranslator-v2.8.3.exe" --clobber
