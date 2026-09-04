@@ -1,0 +1,54 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Verify tkinter
+        run: python -c "import tkinter; print('tkinter OK', tkinter.TkVersion)"
+
+      - name: Install build deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build Windows .exe (onefile, windowed, with ico)
+        shell: bash
+        run: |
+          python -m PyInstaller --noconfirm --windowed --onefile \
+            --name "AmazonTranslator" \
+            --icon assets/icon.ico \
+            --hidden-import=tkinter \
+            --hidden-import=requests \
+            --hidden-import=certifi \
+            --hidden-import=urllib3 \
+            --hidden-import=idna \
+            --hidden-import=charset_normalizer \
+            --hidden-import=bs4 \
+            --hidden-import=lxml \
+            main.py
+
+      - name: Rename exe for release
+        shell: bash
+        run: mv dist/AmazonTranslator.exe dist/AmazonTranslator-v2.8.1.exe
+
+      - name: Upload exe to Release v2.8.1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload v2.8.1 "dist/AmazonTranslator-v2.8.1.exe" --clobber
