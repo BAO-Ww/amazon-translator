@@ -1,0 +1,264 @@
+"""
+智谱 GLM-4-Flash 大模型客户端。
+
+一次请求完成：翻译 + 三档关键词提取。
+关键设计（链式思考 CoT）：先让模型输出「商品本质 product_type」，
+再据此决定关键词，从而区分「商品本身」与「它适配的主产品/品类大词」。
+
+三档关键词：
+- precise 精准词：直接定位【这个商品本身】的核心身份词（绝不含适配主产品/品类词）
+- main    主宽词：品类 / 材质 / 适配主产品（同类品一片）
+- related 相关词：标题中其余有效搜索词（数量/型号/特征/适配范围）
+
+硬约束（用户反复强调）：
+- 关键词是"看懂商品后在标题中提取的身份词"，不是删减凑碎片。
+- 允许合并标题中不连续的概念（Shutter + End Caps -> Shutter End Cap），
+  但每个单词都必须来自标题原文，严禁同义词替换或臆造。
+- 专有名词 / 品牌名 / 型号在翻译中保留英文原文。
+
+接口：OpenAI 兼容 chat/completions（https://open.bigmodel.cn/api/paas/v4）。
+"""
+from __future__ import annotations
+import re
+import json
+import requests
+
+DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
+DEFAULT_MODEL = "glm-4-flash"
+
+_SYSTEM = (
+    "你是亚马逊跨境电商选品专家，精通英文产品标题的中文翻译与三档精准关键词提炼。"
+)
+
+_PROMPT_TEMPLATE = (
+    "你是亚马逊跨境电商选品专家，给卖家做两件事：把英文标题翻成中文 + 提炼买家搜索词。\n\n"
+
+    "【铁律 —— 关键词必须是标题里连续出现的原文】\n"
+    "  每个关键词都必须是**标题字符串中紧挨着连在一起的一串词**，原样照抄。\n"
+    "  不许加词、不许删词、不许换词、不许调顺序、不许把隔开的词拼到一起。\n\n"
+    "  以标题「...for Hunter Douglas, 4 Pack Vinyl Repair Kit, Fits Breezeway Slider Bar...」为例：\n"
+    "    ✅ Vinyl Repair Kit                 —— 标题里就是连着的，照抄\n"
+    "    ✅ Breezeway Slider Bar             —— 标题里就是连着的，照抄\n"
+    "    ❌ Vinyl Shutter Repair Kit         —— 错！Shutter 不在这一串里，是你自己加的\n"
+    "    ❌ Breezeway Slider Bar Connectors  —— 错！Connectors 不在这一串里，是你自己加的\n"
+    "  再以标题「Shutter Tilt Bar End Caps」为例：\n"
+    "    ✅ Tilt Bar End Caps                —— 连着的\n"
+    "    ❌ Shutter End Cap                  —— 错！Shutter 和 End Caps 中间隔着 Tilt Bar，不许跳着拼\n\n"
+
+    "【第一步：完整翻译（最高优先级，绝不能丢字段）】\n"
+    "  把英文标题完整翻译成中文，**每个字段都要翻译**：\n"
+    "    - 尺寸/规格（1.27in / 5-6 QT / 12 Pack）→ 必须翻译成中文（英寸/夸脱/件装）\n"
+    "    - 型号/编号（602-9111 / 07 Series / IPX7）→ 翻译或保留\n"
+    "    - 颜色/材质/工艺（Black / Stainless Steel / Vinyl）→ 必须翻译\n"
+    "    - 场景/特征（Hot Tub / Spa / Kitchen / Pool）→ 必须翻译\n"
+    "    - 品牌（Waterway / Hunter Douglas / Fluval）→ **保留英文原文**\n"
+    "  顺序：尽量保持原标题的字段顺序，不要重新组织。\n\n"
+
+    "【第二步：看懂产品】\n"
+    "  先想清楚：这个商品到底是什么？是成品，还是某个成品的配件/耗材/替换件？\n"
+    "  标题里常同时出现『商品本身』和『它适配的主产品』，必须分清。\n\n"
+
+    "【第三步：三档关键词（每一条都是标题里的连续原文片段）】\n"
+    "  按标题里的自然意群切分，照抄连续片段即可，不要自己组词。\n"
+    "  - precise 精准词：标题里直接点名【这个零件本身】的那串连续文字（产品本体）。\n"
+    "    **只放 1-3 条**，必须是核心产品名，通常是标题开头那段。\n"
+    "    **以下三类一律不许放进精准档**，请放到 main 或 related：\n"
+    "      a) 数量词起头：4 Pack / 12 Pack / 5 Piece ...\n"
+    "      b) 动词起头：Fits ... / Secures ... / Replace ... / Compatible with ... / For ...\n"
+    "      c) 纯品牌名：Hunter Douglas / Eclipse / Waterway / Fluval ...\n"
+    "  - main 主宽词：标题里它适配的主产品 / 品类 / 材质的连续片段（同类品一片）。\n"
+    "    **上面 a/b/c 三类里的品牌和主产品放这里**。2-4 条。\n"
+    "  - related 相关词：标题里其余买家会搜的连续片段（型号/数量/特征/适配范围）。\n"
+    "    2-4 条。上面的数量词（4 Pack）和动词片段（Fits ...）放这里。\n\n"
+
+    "【硬约束 — 必须遵守】\n"
+    "  1. 翻译：每个字段都要翻译出来（尺寸/型号/颜色/品牌），不能丢。\n"
+    "  2. **每一条关键词都必须是标题里的连续原文**——这是最高优先级，违反即作废。\n"
+    "  3. 精准档 = 商品本体对应的连续片段，不放适配主产品的品牌。\n"
+    "  4. 精准档不能为空——每条标题一定至少有 1 段能定位这个品的原文。\n"
+    "  5. 三档不重复、不臆造、不跨词拼接。\n"
+    "  6. **kw_zh 字段**：给三档每一条关键词配中文翻译，键=关键词英文原文，值=简短中文\n"
+    "    （2-10 字，电商叫法）。品牌/型号保留英文（如 \"Hunter Douglas\": \"Hunter Douglas 百叶窗\"）。\n"
+    "    必须覆盖三档所有关键词，一个都不能漏。\n\n"
+
+    "【示例1】百叶窗端盖（注意：Vinyl Repair Kit 照抄，绝不写成 Vinyl Shutter Repair Kit）\n"
+    "标题：Plantation Shutter Tilt Bar End Caps for Hunter Douglas, 4 Pack Vinyl Repair Kit, Fits Breezeway Slider Bar, Secures Control Rods, Connector Replacement, Durable Plastic, DIY Hardware Set\n"
+    '输出：{{"translation":"Hunter Douglas种植园百叶窗倾斜杆端盖，4件装乙烯基修复套件，适配Breezeway滑动杆，固定控制杆，连接件替换，耐用塑料，DIY五金套装","product_type":"百叶窗倾斜杆端盖（配件）","precise":["Plantation Shutter Tilt Bar End Caps"],"main":["Vinyl Repair Kit","Breezeway Slider Bar","Hunter Douglas"],"related":["Connector Replacement","Secures Control Rods","4 Pack"],"kw_zh":{{"Plantation Shutter Tilt Bar End Caps":"种植园百叶窗倾斜杆端盖","Vinyl Repair Kit":"乙烯基修复套件","Breezeway Slider Bar":"滑动杆","Hunter Douglas":"Hunter Douglas 百叶窗","Connector Replacement":"连接件替换","Secures Control Rods":"固定控制杆","4 Pack":"4件装"}}}}\n\n\n'
+
+    "【示例2】过滤器喷嘴（商品是喷嘴，Fluval 是适配主产品品牌）\n"
+    "标题：Replacement Output Nozzle for Fluval 07 Series External Aquarium Canister Filters Assembly for Fluval 107/207/307/407 Replacement Parts\n"
+    '输出：{{"translation":"Fluval 07系列外置水族箱滤桶替换出水喷嘴组件，适用于Fluval 107/207/307/407替换部件","product_type":"过滤器替换喷嘴（配件）","precise":["Replacement Output Nozzle"],"main":["External Aquarium Canister Filters","Fluval 07 Series"],"related":["Replacement Parts","Fluval 107/207/307/407"],"kw_zh":{{"Replacement Output Nozzle":"替换出水喷嘴","External Aquarium Canister Filters":"外置水族箱滤桶","Fluval 07 Series":"Fluval 07系列","Replacement Parts":"替换配件","Fluval 107/207/307/407":"适用Fluval 107/207/307/407"}}}}\n\n\n'
+
+    "【示例3】百叶窗连接件\n"
+    "标题：Shutter Clips for Vinyl Shutter Repair Parts Connectors-Cufflinks,12 Pack Shutter Rear Tilt Bar Connectors Replacement for Blinds Hunter Douglas/Eclipse, Window Shutter Repair Kit(1558 Rear Connector)\n"
+    '输出：{{"translation":"百叶窗夹子，用于乙烯基百叶窗维修配件连接件-袖扣式，12件装百叶窗后倾斜杆连接件，替换Hunter Douglas/Eclipse百叶窗，窗户百叶窗维修套件（1558后连接件）","product_type":"百叶窗后倾斜杆连接件（配件）","precise":["Shutter Rear Tilt Bar Connectors"],"main":["Vinyl Shutter Repair Parts","Window Shutter Repair Kit","Hunter Douglas/Eclipse"],"related":["Shutter Clips","12 Pack","1558 Rear Connector"],"kw_zh":{{"Shutter Rear Tilt Bar Connectors":"百叶窗后倾斜杆连接件","Vinyl Shutter Repair Parts":"乙烯基百叶窗维修配件","Window Shutter Repair Kit":"百叶窗维修套件","Hunter Douglas/Eclipse":"Hunter Douglas/Eclipse 百叶窗","Shutter Clips":"百叶窗夹子","12 Pack":"12件装","1558 Rear Connector":"1558后连接件"}}}}\n\n\n'
+
+    "【示例4】热水浴缸排水阀盖（商品是阀盖，Waterway 是适配主产品）\n"
+    "标题：1.27in Hot Tub Drain Valves Cap Only fit for Waterway Pool and Spa Filters 602-9111 Black Drain Fill Valve Replace Waterway Drain Valve Replacement Parts\n"
+    '输出：{{"translation":"1.27英寸热水浴缸排水阀盖，仅适用于Waterway泳池和水疗过滤器602-9111，黑色排水填充阀，更换Waterway排水阀配件","product_type":"热水浴缸排水阀盖（配件）","precise":["Hot Tub Drain Valves Cap","Drain Valves Cap"],"main":["Waterway Pool and Spa Filters","Waterway Drain Valve"],"related":["Drain Fill Valve","Replacement Parts","602-9111"],"kw_zh":{{"Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Drain Valves Cap":"排水阀盖","Waterway Pool and Spa Filters":"Waterway 泳池水疗过滤器","Waterway Drain Valve":"Waterway 排水阀","Drain Fill Valve":"排水填充阀","Replacement Parts":"替换配件","602-9111":"型号 602-9111"}}}}\n\n\n'
+
+    "现在处理这条标题：\n\n"
+    "{title}\n\n"
+    "严格只输出一个 JSON（不要任何其它文字、不要 Markdown 代码块）：\n"
+    '{{"translation": "中文译文", "product_type": "商品本质（一句话）", "precise": ["..."], "main": ["..."], "related": ["..."], "kw_zh": {{"英文关键词": "中文", ...}}}}'
+)
+
+def _normalize(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip().lower())
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class LLMClient:
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = DEFAULT_BASE_URL,
+        model: str = DEFAULT_MODEL,
+        timeout: float = 25.0,
+    ):
+        if not api_key:
+            raise LLMError("API key 为空")
+        self.api_key = api_key.strip()
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+
+    # ------------------------------------------------------------------
+    def translate_and_keywords(self, title: str) -> tuple[str, dict[str, list[str]], dict[str, str]]:
+        """返回 (中文翻译, {precise, main, related}, kw_zh 关键词中文对照)。
+
+        任何失败都抛 LLMError，由调用方决定回退策略。
+        """
+        title = (title or "").strip()
+        if not title:
+            raise LLMError("标题为空")
+
+        content = self._chat(title)
+        translation, kws_by_tier, kw_zh = self._parse(content, title)
+
+        if not translation:
+            raise LLMError("大模型未返回有效译文")
+        total = sum(len(v) for v in kws_by_tier.values())
+        if total == 0:
+            raise LLMError("大模型未返回有效关键词")
+
+        return translation, kws_by_tier, kw_zh
+
+    # ------------------------------------------------------------------
+    def _chat(self, title: str) -> str:
+        prompt = _PROMPT_TEMPLATE.format(title=title)
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.2,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            r = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
+        except requests.RequestException as e:
+            raise LLMError(f"请求大模型失败: {e}") from e
+
+        if r.status_code != 200:
+            raise LLMError(f"大模型返回 HTTP {r.status_code}: {r.text[:200]}")
+
+        try:
+            data = r.json()
+            content = data["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise LLMError(f"解析大模型响应失败: {e}") from e
+
+        if not content or not str(content).strip():
+            raise LLMError("大模型返回空内容")
+        return str(content)
+
+    # ------------------------------------------------------------------
+    def _parse(
+        self, content: str, title: str
+    ) -> tuple[str, dict[str, list[str]], dict[str, str]]:
+        """解析模型原始输出为 (translation, {precise, main, related}, kw_zh)。
+
+        原则（用户明确要求）：**不做任何过滤，AI 出什么就出什么**。
+        唯一保留的处理：字符串化 + 去空 + 去重（同一词不重复显示）。
+        历史上所有过滤（长度/词数截断、连续原文校验、词性降级、单名词过滤、
+        品类白名单、精准档重排）已全部删除——每一次"过滤"都砍过 AI 的好答案。
+        """
+        obj = self._extract_json(content)
+        translation = str(obj.get("translation", "") or "").strip()
+
+        kws_by_tier: dict[str, list[str]] = {
+            "precise": [],
+            "main": [],
+            "related": [],
+        }
+        # 全局已见词集：跨档去重（normalized），同一短语只显示一次
+        global_seen: set[str] = set()
+
+        for tier in ("precise", "main", "related"):
+            raw_kws = obj.get(tier, [])
+            if not isinstance(raw_kws, list):
+                continue
+            for kw in raw_kws:
+                kw = str(kw).strip()
+                if not kw:
+                    continue
+                kw_norm = _normalize(kw)
+                if kw_norm in global_seen:
+                    continue
+                global_seen.add(kw_norm)
+                kws_by_tier[tier].append(kw)
+
+        # 关键词中文对照：按归一化键匹配，只保留实际留下的关键词的映射
+        kw_zh: dict[str, str] = {}
+        raw_zh = obj.get("kw_zh")
+        if isinstance(raw_zh, dict):
+            zh_by_norm = {_normalize(str(k)): str(v).strip() for k, v in raw_zh.items()}
+            for tier_kws in kws_by_tier.values():
+                for kw in tier_kws:
+                    zh = zh_by_norm.get(_normalize(kw))
+                    if zh:
+                        kw_zh[kw] = zh
+
+        return translation, kws_by_tier, kw_zh
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_json(content: str) -> dict:
+        """容错地抽取 JSON：优先整体解析，失败则抓 ```json``` 代码块，再失败抓首个 {...}。"""
+        text = content.strip()
+
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+
+        m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(1))
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            try:
+                obj = json.loads(m.group(0))
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+
+        raise LLMError(f"无法从模型输出解析 JSON: {text[:200]}")
