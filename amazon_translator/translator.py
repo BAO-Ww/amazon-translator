@@ -52,10 +52,8 @@ def _post_polish(text: str) -> str:
 
 # ---------------------------- 本地缓存 ----------------------------
 def _cache_path() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home())
-    d = Path(base) / "AmazonTranslator"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "translation_cache.json"
+    from .config import config_dir
+    return config_dir() / "translation_cache.json"
 
 
 class _Cache:
