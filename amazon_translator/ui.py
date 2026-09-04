@@ -41,13 +41,21 @@ C_TP_BG = "#e3f3e7"; C_TP_FG = "#1f6f3a"   # 精准·绿
 C_TM_BG = "#e3edf8"; C_TM_FG = "#205494"   # 主宽·蓝
 C_TR_BG = "#fdedda"; C_TR_FG = "#a95518"   # 相关·橙
 
-FONT_UI   = ("Microsoft YaHei UI", 10)
-FONT_H    = ("Microsoft YaHei UI", 16, "bold")
-FONT_SUB  = ("Microsoft YaHei UI", 9)
-FONT_BTN  = ("Microsoft YaHei UI", 10, "bold")
-FONT_BIG  = ("Microsoft YaHei UI", 14, "bold")
-FONT_MONO = ("Consolas", 11)
-FONT_CHIP = ("Microsoft YaHei UI", 10)
+# 跨平台字体：按平台选【单族名】。tkinter 的 font 只接受单族名，不能塞多族 tuple（v2.9 翻车教训）
+if sys.platform == "darwin":
+    _FONT_UI = "PingFang SC"
+    _FONT_MONO = "Menlo"
+else:
+    _FONT_UI = "Microsoft YaHei UI"
+    _FONT_MONO = "Consolas"
+
+FONT_UI   = (_FONT_UI, 10)
+FONT_H    = (_FONT_UI, 16, "bold")
+FONT_SUB  = (_FONT_UI, 9)
+FONT_BTN  = (_FONT_UI, 10, "bold")
+FONT_BIG  = (_FONT_UI, 14, "bold")
+FONT_MONO = (_FONT_MONO, 11)
+FONT_CHIP = (_FONT_UI, 10)
 
 APP_VERSION = "v2.8"
 
@@ -116,7 +124,7 @@ def _ghost_button(parent, text, command, width=None):
         activebackground="#eef2f7", activeforeground=C_BRAND_PR,
         relief="flat", bd=0, highlightthickness=1,
         highlightbackground=C_BORDER,
-        font=("Microsoft YaHei UI", 10), padx=16, pady=6, cursor="hand2",
+        font=(_FONT_UI, 10), padx=16, pady=6, cursor="hand2",
         width=width,
     )
 
@@ -137,7 +145,7 @@ def _inline_link(parent, text, command, color=C_BRAND):
     """蓝色文字链接"""
     lbl = tk.Label(
         parent, text=text, bg=C_CARD, fg=color,
-        font=("Microsoft YaHei UI", 10), cursor="hand2",
+        font=(_FONT_UI, 10), cursor="hand2",
     )
 
     def _go(_):
@@ -239,12 +247,23 @@ class App:
         except Exception:
             pass
 
-        ico = _resource_path("assets/icon.ico")
-        if os.path.exists(ico):
-            try:
-                self.root.iconbitmap(default=ico)
-            except Exception:
-                pass
+        # 图标：Windows 用 .ico（iconbitmap），macOS 用 PNG（iconphoto，Dock 图标）
+        if sys.platform == "darwin":
+            png = _resource_path("assets/icon_square.png")
+            if not os.path.exists(png):
+                png = _resource_path("assets/icon.png")
+            if os.path.exists(png):
+                try:
+                    self.root.iconphoto(True, tk.PhotoImage(file=png))
+                except Exception:
+                    pass
+        else:
+            ico = _resource_path("assets/icon.ico")
+            if os.path.exists(ico):
+                try:
+                    self.root.iconbitmap(default=ico)
+                except Exception:
+                    pass
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -278,7 +297,7 @@ class App:
         tk.Label(
             header, text="亚马逊翻译",
             bg=C_CARD, fg=C_TEXT,
-            font=("Microsoft YaHei UI", 10, "bold"),
+            font=(_FONT_UI, 10, "bold"),
         ).pack(side="left", padx=(18, 0), pady=10)
 
         # 右侧（最右先 pack，其余向左排）
@@ -330,13 +349,13 @@ class App:
 
         tk.Label(
             row, text="链接 / ASIN", bg=C_PAGE, fg=C_SUB,
-            font=("Microsoft YaHei UI", 9),
+            font=(_FONT_UI, 9),
         ).pack(side="left", padx=(0, 8))
 
         self._url_var = tk.StringVar()
         self._url_entry = tk.Entry(
             row, textvariable=self._url_var,
-            font=("Consolas", 10), relief="flat", bd=0,
+            font=(_FONT_MONO, 10), relief="flat", bd=0,
             highlightthickness=1, highlightbackground=C_BORDER,
             bg="#ffffff", fg=C_TEXT,
         )
@@ -407,7 +426,7 @@ class App:
 
         top = tk.Frame(card, bg=C_CARD)
         top.pack(fill="x", padx=14, pady=(8, 0))
-        tk.Label(top, text=label, bg=C_CARD, fg=C_SUB, font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        tk.Label(top, text=label, bg=C_CARD, fg=C_SUB, font=(_FONT_UI, 10, "bold")).pack(side="left")
 
         box = tk.Frame(card, bg=C_CARD)
         box.pack(fill="both", expand=True, padx=10, pady=(4, 10))
@@ -448,12 +467,12 @@ class App:
         head = tk.Frame(kw_root, bg=C_PAGE)
         head.pack(fill="x", pady=(2, 4))
         tk.Label(head, text="产品关键词", bg=C_PAGE, fg=C_TEXT,
-                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+                 font=(_FONT_UI, 11, "bold")).pack(side="left")
         self.kw_count_lbl = tk.Label(head, text="", bg=C_PAGE, fg=C_SUB, font=FONT_SUB)
         self.kw_count_lbl.pack(side="left", padx=(10, 0))
         self._copy_all_lbl = tk.Label(
             head, text="复制全部", bg=C_PAGE, fg=C_BRAND,
-            font=("Microsoft YaHei UI", 10), cursor="hand2",
+            font=(_FONT_UI, 10), cursor="hand2",
         )
         self._copy_all_lbl.pack(side="right")
         self._copy_all_lbl.bind("<Button-1>", lambda e: self._copy_all_keywords())
@@ -480,7 +499,7 @@ class App:
             head_row.pack(fill="x")
             tk.Frame(head_row, bg=acc, width=3, height=12).pack(side="left", padx=(0, 6))
             tk.Label(head_row, text=label, bg=bg, fg=fg,
-                     font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+                     font=(_FONT_UI, 10, "bold")).pack(side="left")
             tk.Label(head_row, text="  · " + sub, bg=bg, fg=C_SUB,
                      font=FONT_SUB).pack(side="left")
 
@@ -537,7 +556,7 @@ class App:
         card.pack(fill="both", expand=True, padx=14, pady=14)
 
         tk.Label(card, text="接入智谱大模型 GLM-4-Flash（永久免费）",
-                 bg=C_CARD, fg=C_TEXT, font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w")
+                 bg=C_CARD, fg=C_TEXT, font=(_FONT_UI, 13, "bold")).pack(anchor="w")
         tk.Label(card,
                  text=("在 bigmodel.cn 实名 → 控制台「API Keys」→ 创建并复制 → 粘贴到下方。\n"
                        "接入后关键词按「精准 / 主宽 / 相关」三档识别，未填写则用离线兜底。"),
@@ -547,7 +566,7 @@ class App:
         row.pack(fill="x")
         self._key_var = tk.StringVar(value=app_config.get_api_key())
         entry = tk.Entry(row, textvariable=self._key_var, show="*",
-                         font=("Consolas", 10), relief="flat", bd=0,
+                         font=(_FONT_MONO, 10), relief="flat", bd=0,
                          highlightthickness=1, highlightbackground=C_BORDER,
                          bg="#ffffff", fg=C_TEXT)
         entry.pack(side="left", fill="x", expand=True, ipady=6)
@@ -562,7 +581,7 @@ class App:
         btns.pack(fill="x", pady=(16, 0))
 
         link1 = tk.Label(btns, text="清除 Key", bg=C_CARD, fg=C_BRAND,
-                         font=("Microsoft YaHei UI", 10), cursor="hand2")
+                         font=(_FONT_UI, 10), cursor="hand2")
         link1.pack(side="left")
         link1.bind("<Button-1>", lambda e: self._save_key("", dlg))
 
@@ -882,9 +901,8 @@ class App:
             try:
                 if not self._hang_reported:
                     self._hang_reported = True
-                    base = os.environ.get("APPDATA") or str(os.path.expanduser("~"))
-                    d = os.path.join(base, "AmazonTranslator")
-                    os.makedirs(d, exist_ok=True)
+                    from .config import config_dir
+                    d = str(config_dir())
                     with open(os.path.join(d, "hang.log"), "a", encoding="utf-8") as f:
                         f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
                                 f"主循环疑似卡死（心跳停滞 >8s）\n")
