@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 import os
+import sys
 import json
 from pathlib import Path
 
@@ -16,8 +17,17 @@ DEFAULT_API_KEY = 'eedf0a7a971d4a46823185dbabf8b04a.4AraKMykpsOerINf'
 
 
 def config_dir() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home())
-    d = Path(base) / "AmazonTranslator"
+    if sys.platform == "darwin":
+        # macOS 规范路径：~/Library/Application Support/AmazonTranslator/
+        d = Path.home() / "Library" / "Application Support" / "AmazonTranslator"
+    elif os.name == "nt":
+        # Windows：%APPDATA%\AmazonTranslator\（保持不变）
+        base = os.environ.get("APPDATA") or str(Path.home())
+        d = Path(base) / "AmazonTranslator"
+    else:
+        # Linux：$XDG_CONFIG_HOME/AmazonTranslator/ 或 ~/.config/AmazonTranslator/
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        d = Path(base) / "AmazonTranslator"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
