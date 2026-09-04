@@ -299,6 +299,11 @@ class App:
         )
         self._status_lbl.pack(side="right", padx=(0, 12))
 
+        # 翻译进度条（默认隐藏；翻译时显示并持续转圈，让用户明确知道"在跑"）
+        self._progress = ttk.Progressbar(right, mode="indeterminate", length=90)
+        self._progress.pack(side="right", padx=(0, 6))
+        self._progress.pack_forget()
+
         # API 状态（点击可改 key）
         self._api_lbl = tk.Label(
             right, text="", bg=C_CARD, fg=C_SUB, font=FONT_SUB, cursor="hand2",
@@ -769,6 +774,12 @@ class App:
             return
         self._busy = True
         self._flash_status("翻译中…", color=C_BRAND_PR)
+        # 显示并启动进度条（覆盖原 _flash_status 2.5 秒自动清空的问题——慢翻译时也能看到在跑）
+        try:
+            self._progress.pack(side="right", padx=(0, 6))
+            self._progress.start(12)
+        except Exception:
+            pass
 
         def worker():
             try:
@@ -824,6 +835,12 @@ class App:
     def _handle_job(self, kind, data):
         if kind == "idle":
             self._busy = False
+            # 隐藏并停止进度条
+            try:
+                self._progress.stop()
+                self._progress.pack_forget()
+            except Exception:
+                pass
         elif kind == "done_translate":
             result, kws, kw_zh, _src, engine = data
             self._set_output(result)
