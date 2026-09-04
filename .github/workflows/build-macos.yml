@@ -1,0 +1,75 @@
+name: Build macOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Verify tkinter
+        run: python -c "import tkinter; print('tkinter OK', tkinter.TkVersion)"
+
+      - name: Install build deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # 用 macOS 自带 sips + iconutil 把 PNG 生成 .icns（PyInstaller 的 --icon 在 macOS 上要 .icns 才好看）
+      - name: Build .icns from icon_square.png
+        run: |
+          mkdir -p build/AmazonTranslator.iconset
+          sips -z 16 16     assets/icon_square.png --out build/AmazonTranslator.iconset/icon_16x16.png       >/dev/null
+          sips -z 32 32     assets/icon_square.png --out build/AmazonTranslator.iconset/icon_16x16@2x.png    >/dev/null
+          sips -z 32 32     assets/icon_square.png --out build/AmazonTranslator.iconset/icon_32x32.png       >/dev/null
+          sips -z 64 64     assets/icon_square.png --out build/AmazonTranslator.iconset/icon_32x32@2x.png    >/dev/null
+          sips -z 128 128   assets/icon_square.png --out build/AmazonTranslator.iconset/icon_128x128.png     >/dev/null
+          sips -z 256 256   assets/icon_square.png --out build/AmazonTranslator.iconset/icon_128x128@2x.png  >/dev/null
+          sips -z 256 256   assets/icon_square.png --out build/AmazonTranslator.iconset/icon_256x256.png     >/dev/null
+          sips -z 512 512   assets/icon_square.png --out build/AmazonTranslator.iconset/icon_256x256@2x.png  >/dev/null
+          sips -z 512 512   assets/icon_square.png --out build/AmazonTranslator.iconset/icon_512x512.png     >/dev/null
+          sips -z 1024 1024 assets/icon_square.png --out build/AmazonTranslator.iconset/icon_512x512@2x.png  >/dev/null
+          iconutil -c icns build/AmazonTranslator.iconset -o build/AmazonTranslator.icns
+
+      - name: Build macOS .app (onefile, windowed, with icns)
+        run: |
+          python -m PyInstaller --noconfirm --windowed --onefile \
+            --name "AmazonTranslator" \
+            --icon build/AmazonTranslator.icns \
+            --hidden-import=tkinter \
+            --hidden-import=requests \
+            --hidden-import=certifi \
+            --hidden-import=urllib3 \
+            --hidden-import=idna \
+            --hidden-import=charset_normalizer \
+            --hidden-import=bs4 \
+            --hidden-import=lxml \
+            main.py
+
+      - name: Package as DMG (disk image, drag-to-Applications)
+        run: |
+          cd dist
+          hdiutil create \
+            -volname "AmazonTranslator" \
+            -srcfolder "AmazonTranslator.app" \
+            -ov \
+            -format UDZO \
+            "../AmazonTranslator-macOS-v2.8.1.dmg"
+
+      - name: Upload DMG to Release v2.8.1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload v2.8.1 "AmazonTranslator-macOS-v2.8.1.dmg" --clobber
