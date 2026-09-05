@@ -109,7 +109,7 @@ FONT_BIG  = (_FONT_UI, 21, "bold")
 FONT_MONO = (_FONT_MONO, 17)
 FONT_CHIP = (_FONT_UI, 15)
 
-APP_VERSION = "v2.8.6"
+APP_VERSION = "v2.8.7"
 
 
 # ===================== 资源路径 =====================
@@ -458,14 +458,13 @@ class App:
         body = tk.Frame(self.root, bg=C_PAGE)
         body.pack(fill="x", padx=18, pady=(10, 8))
 
-        # 左：原文（矮高度）
-        self.input_text = self._make_text_box(
-            body, label="原文", height=120,
-            placeholder="或在此直接粘贴亚马逊英文标题",
-        )
+        # 左：原文（无占位符提示；点击空白框时直接从剪贴板粘贴填入）
+        self.input_text = self._make_text_box(body, label="原文", height=120)
+        self.input_text.bind("<Button-1>", self._on_input_click_paste, add="+")
 
-        # 右：译文
+        # 右：译文（点击直接复制到剪贴板）
         self.output_text = self._make_text_box(body, label="译文", height=120, readonly=True)
+        self.output_text.bind("<Button-1>", self._on_output_click_copy, add="+")
 
     def _make_text_box(self, parent, label, placeholder=None, readonly=False, height=130):
         """圆角白卡 + 左上小灰 label + Text。height 限定卡片高度（不让双栏占太多面积）。"""
@@ -659,11 +658,35 @@ class App:
             txt.configure(fg=C_TEXT)
 
     def _on_input_focus_out(self, _e=None):
+        # 已移除占位符提示文本，失焦时不做恢复
+        pass
+
+    def _on_input_click_paste(self, _e=None):
+        """点击原文框：若为空，从剪贴板读取填入并触发翻译；非空则不打扰（保留默认设光标行为）。"""
         txt = self.input_text
-        if not txt.get("1.0", "end").strip():
-            txt._placeholder_on = True
-            txt.insert("1.0", txt._placeholder)
-            txt.configure(fg=C_PLACE)
+        is_empty = getattr(txt, "_placeholder_on", False) or not txt.get("1.0", "end").strip()
+        if not is_empty:
+            return
+        try:
+            content = self.root.clipboard_get()
+        except Exception:
+            return
+        if not content or not content.strip():
+            return
+        txt.delete("1.0", "end")
+        if getattr(txt, "_placeholder_on", False):
+            txt._placeholder_on = False
+            txt.configure(fg=C_TEXT)
+        txt.insert("1.0", content)
+        self._schedule_auto_translate()
+
+    def _on_output_click_copy(self, _e=None):
+        """点击译文框：复制译文到剪贴板（保留默认设光标行为，add="+"）。"""
+        text = self.output_text.get("1.0", "end").strip()
+        if not text or text.startswith("[翻译失败"):
+            return
+        self._copy_to_clipboard(text)
+        self._flash_status("已复制译文")
 
     def _on_text_modified(self, _e=None):
         if not self._realtime.get():
