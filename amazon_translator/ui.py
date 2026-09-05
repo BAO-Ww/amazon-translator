@@ -41,6 +41,58 @@ C_TP_BG = "#e3f3e7"; C_TP_FG = "#1f6f3a"   # 精准·绿
 C_TM_BG = "#e3edf8"; C_TM_FG = "#205494"   # 主宽·蓝
 C_TR_BG = "#fdedda"; C_TR_FG = "#a95518"   # 相关·橙
 
+# ===================== 自绘进度条 =====================
+class _ProgressBar(tk.Frame):
+    """自绘进度条：替代 ttk.Progressbar 避免 macOS aqua theme 下 indeterminate 模式的黑块渲染 bug。
+    接口兼容 ttk.Progressbar：start() / stop() / pack() / pack_forget()。"""
+    def __init__(self, parent, width=120, height=6, color="#4584e0"):
+        super().__init__(parent, bg="#f4f5f7", width=width, height=height)
+        self._width = width
+        self._color = color
+        self._running = False
+        self._x = 0
+        self._dx = 3
+        self._after_id = None
+        self._bar = tk.Frame(self, bg=color, width=30, height=height)
+        self._bar.place(x=0, y=0, height=height)
+        self.pack_propagate(False)
+
+    def start(self):
+        if self._running:
+            return
+        self._running = True
+        self._after_id = self.after(30, self._animate)
+
+    def stop(self):
+        self._running = False
+        if self._after_id:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+        try:
+            self._bar.place(x=0, y=0, width=30)
+        except Exception:
+            pass
+
+    def _animate(self):
+        if not self._running:
+            return
+        self._x += self._dx
+        if self._x <= 0:
+            self._x = 0
+            self._dx = -self._dx
+        elif self._x + 30 >= self._width:
+            self._x = self._width - 30
+            self._dx = -self._dx
+        try:
+            self._bar.place(x=self._x, y=0, width=30)
+        except Exception:
+            return
+        self._after_id = self.after(30, self._animate)
+
+
 # 跨平台字体：按平台选【单族名】。tkinter 的 font 只接受单族名，不能塞多族 tuple（v2.9 翻车教训）
 if sys.platform == "darwin":
     _FONT_UI = "PingFang SC"
@@ -49,15 +101,15 @@ else:
     _FONT_UI = "Microsoft YaHei UI"
     _FONT_MONO = "Consolas"
 
-FONT_UI   = (_FONT_UI, 10)
-FONT_H    = (_FONT_UI, 16, "bold")
-FONT_SUB  = (_FONT_UI, 9)
-FONT_BTN  = (_FONT_UI, 10, "bold")
-FONT_BIG  = (_FONT_UI, 14, "bold")
-FONT_MONO = (_FONT_MONO, 11)
-FONT_CHIP = (_FONT_UI, 10)
+FONT_UI   = (_FONT_UI, 15)
+FONT_H    = (_FONT_UI, 24, "bold")
+FONT_SUB  = (_FONT_UI, 14)
+FONT_BTN  = (_FONT_UI, 15, "bold")
+FONT_BIG  = (_FONT_UI, 21, "bold")
+FONT_MONO = (_FONT_MONO, 17)
+FONT_CHIP = (_FONT_UI, 15)
 
-APP_VERSION = "v2.8.5"
+APP_VERSION = "v2.8.6"
 
 
 # ===================== 资源路径 =====================
@@ -124,7 +176,7 @@ def _ghost_button(parent, text, command, width=None):
         activebackground="#eef2f7", activeforeground=C_BRAND_PR,
         relief="flat", bd=0, highlightthickness=1,
         highlightbackground=C_BORDER,
-        font=(_FONT_UI, 10), padx=16, pady=6, cursor="hand2",
+        font=(_FONT_UI, 15), padx=16, pady=6, cursor="hand2",
         width=width,
     )
 
@@ -145,7 +197,7 @@ def _inline_link(parent, text, command, color=C_BRAND):
     """蓝色文字链接"""
     lbl = tk.Label(
         parent, text=text, bg=C_CARD, fg=color,
-        font=(_FONT_UI, 10), cursor="hand2",
+        font=(_FONT_UI, 15), cursor="hand2",
     )
 
     def _go(_):
@@ -297,7 +349,7 @@ class App:
         tk.Label(
             header, text="亚马逊翻译",
             bg=C_CARD, fg=C_TEXT,
-            font=(_FONT_UI, 10, "bold"),
+            font=(_FONT_UI, 15, "bold"),
         ).pack(side="left", padx=(18, 0), pady=10)
 
         # 右侧（最右先 pack，其余向左排）
@@ -319,7 +371,8 @@ class App:
         self._status_lbl.pack(side="right", padx=(0, 12))
 
         # 翻译进度条（默认隐藏；翻译时显示并持续转圈，让用户明确知道"在跑"）
-        self._progress = ttk.Progressbar(right, mode="indeterminate", length=90)
+        # 自绘进度条：替代 ttk.Progressbar，避免 macOS aqua theme 下 indeterminate 模式的黑块渲染 bug
+        self._progress = _ProgressBar(right, width=90, height=6)
         self._progress.pack(side="right", padx=(0, 6))
         self._progress.pack_forget()
 
@@ -349,13 +402,13 @@ class App:
 
         tk.Label(
             row, text="链接 / ASIN", bg=C_PAGE, fg=C_SUB,
-            font=(_FONT_UI, 9),
+            font=(_FONT_UI, 14),
         ).pack(side="left", padx=(0, 8))
 
         self._url_var = tk.StringVar()
         self._url_entry = tk.Entry(
             row, textvariable=self._url_var,
-            font=(_FONT_MONO, 10), relief="flat", bd=0,
+            font=(_FONT_MONO, 17), relief="flat", bd=0,
             highlightthickness=1, highlightbackground=C_BORDER,
             bg="#ffffff", fg=C_TEXT,
         )
@@ -426,7 +479,7 @@ class App:
 
         top = tk.Frame(card, bg=C_CARD)
         top.pack(fill="x", padx=14, pady=(8, 0))
-        tk.Label(top, text=label, bg=C_CARD, fg=C_SUB, font=(_FONT_UI, 10, "bold")).pack(side="left")
+        tk.Label(top, text=label, bg=C_CARD, fg=C_SUB, font=(_FONT_UI, 15, "bold")).pack(side="left")
 
         box = tk.Frame(card, bg=C_CARD)
         box.pack(fill="both", expand=True, padx=10, pady=(4, 10))
@@ -467,12 +520,12 @@ class App:
         head = tk.Frame(kw_root, bg=C_PAGE)
         head.pack(fill="x", pady=(2, 4))
         tk.Label(head, text="产品关键词", bg=C_PAGE, fg=C_TEXT,
-                 font=(_FONT_UI, 11, "bold")).pack(side="left")
+                 font=(_FONT_UI, 17, "bold")).pack(side="left")
         self.kw_count_lbl = tk.Label(head, text="", bg=C_PAGE, fg=C_SUB, font=FONT_SUB)
         self.kw_count_lbl.pack(side="left", padx=(10, 0))
         self._copy_all_lbl = tk.Label(
             head, text="复制全部", bg=C_PAGE, fg=C_BRAND,
-            font=(_FONT_UI, 10), cursor="hand2",
+            font=(_FONT_UI, 15), cursor="hand2",
         )
         self._copy_all_lbl.pack(side="right")
         self._copy_all_lbl.bind("<Button-1>", lambda e: self._copy_all_keywords())
@@ -499,7 +552,7 @@ class App:
             head_row.pack(fill="x")
             tk.Frame(head_row, bg=acc, width=3, height=12).pack(side="left", padx=(0, 6))
             tk.Label(head_row, text=label, bg=bg, fg=fg,
-                     font=(_FONT_UI, 10, "bold")).pack(side="left")
+                     font=(_FONT_UI, 15, "bold")).pack(side="left")
             tk.Label(head_row, text="  · " + sub, bg=bg, fg=C_SUB,
                      font=FONT_SUB).pack(side="left")
 
@@ -556,7 +609,7 @@ class App:
         card.pack(fill="both", expand=True, padx=14, pady=14)
 
         tk.Label(card, text="接入智谱大模型 GLM-4-Flash（永久免费）",
-                 bg=C_CARD, fg=C_TEXT, font=(_FONT_UI, 13, "bold")).pack(anchor="w")
+                 bg=C_CARD, fg=C_TEXT, font=(_FONT_UI, 20, "bold")).pack(anchor="w")
         tk.Label(card,
                  text=("在 bigmodel.cn 实名 → 控制台「API Keys」→ 创建并复制 → 粘贴到下方。\n"
                        "接入后关键词按「精准 / 主宽 / 相关」三档识别，未填写则用离线兜底。"),
@@ -566,7 +619,7 @@ class App:
         row.pack(fill="x")
         self._key_var = tk.StringVar(value=app_config.get_api_key())
         entry = tk.Entry(row, textvariable=self._key_var, show="*",
-                         font=(_FONT_MONO, 10), relief="flat", bd=0,
+                         font=(_FONT_MONO, 17), relief="flat", bd=0,
                          highlightthickness=1, highlightbackground=C_BORDER,
                          bg="#ffffff", fg=C_TEXT)
         entry.pack(side="left", fill="x", expand=True, ipady=6)
@@ -581,7 +634,7 @@ class App:
         btns.pack(fill="x", pady=(16, 0))
 
         link1 = tk.Label(btns, text="清除 Key", bg=C_CARD, fg=C_BRAND,
-                         font=(_FONT_UI, 10), cursor="hand2")
+                         font=(_FONT_UI, 15), cursor="hand2")
         link1.pack(side="left")
         link1.bind("<Button-1>", lambda e: self._save_key("", dlg))
 
@@ -796,7 +849,7 @@ class App:
         # 显示并启动进度条（覆盖原 _flash_status 2.5 秒自动清空的问题——慢翻译时也能看到在跑）
         try:
             self._progress.pack(side="right", padx=(0, 6))
-            self._progress.start(12)
+            self._progress.start()
         except Exception:
             pass
 
@@ -805,12 +858,13 @@ class App:
                 if kind == "translate":
                     result, kws, kw_zh, engine = self._do_translate(payload)
                     self._job_q.put(("done_translate", (result, kws, kw_zh, payload, engine)))
+                    self._job_q.put(("idle", None))
                 elif kind == "fetch":
                     title = fetch_title(payload)
                     self._job_q.put(("done_fetch", title))
+                    # fetch 成功故意不 put idle：由 done_fetch 处理器启动 translate，translate 完成才统一 idle
             except Exception as e:
                 self._job_q.put(("error", str(e)))
-            finally:
                 self._job_q.put(("idle", None))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -871,6 +925,8 @@ class App:
             self.input_text.insert("1.0", data)
             self.input_text.configure(fg=C_TEXT)
             self._auto_last = data
+            # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
+            self._busy = False
             self._submit_job("translate", data)
         elif kind == "error":
             self._busy = False

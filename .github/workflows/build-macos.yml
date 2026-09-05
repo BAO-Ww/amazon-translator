@@ -44,9 +44,9 @@ jobs:
           sips -z 1024 1024 assets/icon_square.png --out build/AmazonTranslator.iconset/icon_512x512@2x.png  >/dev/null
           iconutil -c icns build/AmazonTranslator.iconset -o build/AmazonTranslator.icns
 
-      - name: Build macOS .app (onefile, windowed, with icns)
+      - name: Build macOS .app (onedir, windowed, with icns) — onedir 启动快，不用每次解压 onefile 到 /tmp
         run: |
-          python -m PyInstaller --noconfirm --windowed --onefile \
+          python -m PyInstaller --noconfirm --windowed \
             --name "AmazonTranslator" \
             --icon build/AmazonTranslator.icns \
             --hidden-import=tkinter \
@@ -67,9 +67,9 @@ jobs:
             -srcfolder "AmazonTranslator.app" \
             -ov \
             -format UDZO \
-            "../AmazonTranslator-macOS-v2.8.5.dmg"
+            "../AmazonTranslator-macOS-v2.8.6.dmg"
 
-      - name: Upload DMG to Release v2.8.5
+      - name: Upload DMG to Release v2.8.6
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v2.8.5 "AmazonTranslator-macOS-v2.8.5.dmg" --clobber
+        run: gh release upload v2.8.6 "AmazonTranslator-macOS-v2.8.6.dmg" --clobber
