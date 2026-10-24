@@ -52,7 +52,9 @@ def get_key() -> str:
     for name in ("key.txt", "llm_key.txt"):
         p = os.path.join(here, name)
         if os.path.exists(p):
-            v = open(p, encoding="utf-8").read().strip()
+            # utf-8-sig：自动吃掉 BOM（Windows PowerShell 5.1 写文件默认带 BOM，
+            # 带 BOM 的 key 注入进源码会导致鉴权失败）
+            v = open(p, encoding="utf-8-sig").read().strip().lstrip("\ufeff").strip()
             if v:
                 return v
     print("!! 找不到新 key：设置 LLM_NEW_KEY 环境变量，或把 key 写进 tools/key.txt")
