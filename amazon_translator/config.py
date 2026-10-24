@@ -78,3 +78,34 @@ def set_api_key(key: str):
         # 显式写空值（不 pop）：保留"用户主动清除"的语义，get_api_key 据此不再回退内置 key
         cfg["api_key"] = ""
     save_config(cfg)
+
+
+def get_update_source() -> str:
+    """自建更新源地址（Cloudflare Worker 等中转服务）。
+
+    仓库转私有后，GitHub API 匿名访问返回 404，自动更新会失效；
+    配了这个地址就改走代理源，服务端持有 PAT，客户端不含任何凭证。
+    留空 = 只用 GitHub 官方直连（公开仓时可用）。
+    """
+    return str(load_config().get("update_source", "") or "").strip().rstrip("/")
+
+
+def set_update_source(url: str):
+    cfg = load_config()
+    url = (url or "").strip().rstrip("/")
+    if url:
+        cfg["update_source"] = url
+    else:
+        cfg["update_source"] = ""
+    save_config(cfg)
+
+
+def get_update_access_key() -> str:
+    """代理访问密钥（可选）。Worker 里 ACCESS_KEY 设了就必须带。"""
+    return str(load_config().get("update_access_key", "") or "").strip()
+
+
+def set_update_access_key(key: str):
+    cfg = load_config()
+    cfg["update_access_key"] = (key or "").strip()
+    save_config(cfg)

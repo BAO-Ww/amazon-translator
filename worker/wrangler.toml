@@ -1,0 +1,6 @@
+name = "amazon-translator-update"
+main = "worker/index.js"
+compatibility_date = "2024-11-01"
+
+# Worker 只出 302 重定向 + JSON，不搬运安装包流量，免费额度足够个人工具用。
+# 部署：npm i -g wrangler → wrangler secret put GH_TOKEN → wrangler deploy

@@ -24,7 +24,9 @@ from .amazon_scraper import fetch_title, extract_asin
 from .llm import LLMClient
 from . import config as app_config
 from . import __version__
-from .updater import check_latest, RELEASE_URL
+from .updater import (
+    check_latest, RELEASE_URL, download_update, open_in_file_manager,
+)
 from .applog import setup_logger
 
 
@@ -402,7 +404,9 @@ class App:
         self._tier_pills: dict = {}   # tier -> [Pill]（当前已布局的胶囊）
         self._tier_chips: dict = {}   # tier -> [(display, fg, kw)] 胶囊规格（reflow 两遍法用）
         self._status_clear_after = None
-        self._update_available = None  # 新版本号（有值时状态栏可点击跳转下载）
+        self._update_available = None  # 新版本号（有值时状态栏可点击下载安装包）
+        self._update_downloading = False  # 下载中标志：防重复点击
+        self._update_dl_path = None      # 下载完成后的文件路径
 
         self._build_window()
         self._build()
@@ -496,13 +500,13 @@ class App:
         right = tk.Frame(header, bg=C_CARD)
         right.pack(side="right", padx=18, pady=8)
 
-        # 状态条（不限宽，长提示完整显示；2.5s 自动清空；有新版本时可点击跳转下载）
+        # 状态条（不限宽，长提示完整显示；2.5s 自动清空；有新版本时可点击下载安装包）
         self._status_lbl = tk.Label(
             right, text="", bg=C_CARD, fg=C_SUCCESS, font=_FONTS.f["sub"],
             anchor="e", cursor="hand2",
         )
         self._status_lbl.pack(side="right", padx=(0, 12))
-        self._status_lbl.bind("<Button-1>", lambda e: self._open_update_page())
+        self._status_lbl.bind("<Button-1>", lambda e: self._start_update_download())
 
         # 翻译进度条（默认隐藏；翻译时显示并持续转圈，点击可取消当前翻译）
         # 自绘进度条：替代 ttk.Progressbar，避免 macOS aqua theme 下 indeterminate 模式的黑块渲染 bug
@@ -714,7 +718,7 @@ class App:
 
     # -------------------- 更新检查 --------------------
     def _check_update(self):
-        """启动后后台查 GitHub 最新 release；有新版走 _job_q 提示。
+        """启动后后台查最新 release；有新版走 _job_q 提示。
         私有仓（404）/ 无网络 / 超时都静默跳过，不打扰。"""
         def worker():
             latest = check_latest()
@@ -722,7 +726,44 @@ class App:
                 self._job_q.put(("update_found", latest))
         threading.Thread(target=worker, daemon=True).start()
 
+    def _start_update_download(self):
+        """状态栏点击「有新版」：直接在软件里下载安装包，不用跳网页。
+
+        私有仓时 GitHub release 页面同事根本打不开（未登录 404），
+        所以必须走软件内下载：自建代理源 → GitHub 直连（公开仓）自动降级。
+        """
+        if not self._update_available:
+            return
+        if self._update_downloading:
+            self._flash_status("正在下载新版本，请稍候…")
+            return
+
+        self._update_downloading = True
+        self._status_lbl.configure(text="⏬ 正在下载新版本…", fg=C_BRAND_PR)
+        self.log.info("开始下载新版本 v%s", self._update_available)
+
+        def worker():
+            def on_progress(got: int, total: int):
+                # 进度回调在 worker 线程 → 通过队列回主线程更新（不能直接碰 UI）
+                # 节流：每收到 256KB 或进度跨 1% 才投一次，避免 26MB 产生 400+ 条队列消息
+                if total > 0:
+                    pct = got * 100 // total
+                    last = getattr(self, "_update_last_pct", -1)
+                    if pct == last and got != total:
+                        return
+                    self._update_last_pct = pct
+                self._job_q.put(("update_progress", (got, total)))
+            try:
+                path = download_update(progress=on_progress, version=self._update_available)
+            except Exception as e:
+                self.log.warning("下载新版本异常: %s: %s", type(e).__name__, e)
+                path = None
+            self._job_q.put(("update_downloaded", path))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _open_update_page(self):
+        """备用路径：直接开 release 页（代理源不可用时给用户一个手动出口）。"""
         if self._update_available:
             import webbrowser
             try:
@@ -731,7 +772,7 @@ class App:
                 pass
 
     def _show_update_banner(self, latest: str):
-        """状态栏提示新版本（常驻 30s，可点击跳转 release 页）。"""
+        """状态栏提示新版本（常驻 60s，点击即在软件内下载安装包）。"""
         self._update_available = latest
         try:
             self._status_lbl.configure(
@@ -740,16 +781,44 @@ class App:
                 try: self.root.after_cancel(self._status_clear_after)
                 except Exception: pass
             self._status_clear_after = self.root.after(
-                30000, lambda: self._status_lbl.configure(text=""))
+                60000, lambda: self._status_lbl.configure(text=""))
         except Exception:
             pass
         self.log.info("发现新版本: v%s（当前 v%s）", latest, __version__)
 
-    def _open_settings(self):
+    def _update_download_progress(self, got: int, total: int):
+        """下载进度刷新（主线程）。"""
+        try:
+            if total > 0:
+                pct = min(100, int(got * 100 / total))
+                self._status_lbl.configure(
+                    text=f"⏬ 下载中 {pct}%（{got // 1048576} / {total // 1048576} MB）",
+                    fg=C_BRAND_PR)
+            else:
+                self._status_lbl.configure(
+                    text=f"⏬ 下载中 {got // 1048576} MB", fg=C_BRAND_PR)
+        except Exception:
+            pass
+
+    def _update_download_done(self, path):
+        """下载完成：弹窗告知路径，一键打开所在文件夹。"""
+        self._update_downloading = False
+        if not path:
+            self._flash_status("新版本下载失败，请检查网络或更新源配置", color="#c0392b")
+            self.log.warning("新版本下载失败")
+            return
+
+        self._update_dl_path = path
+        self.log.info("新版本已下载: %s", path)
+        try:
+            self._status_lbl.configure(text="✅ 新版本已下载", fg=C_SUCCESS)
+        except Exception:
+            pass
+
         dlg = tk.Toplevel(self.root)
-        dlg.title("设置")
+        dlg.title("新版本已下载")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("520x150")
+        dlg.geometry("460x210")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
@@ -759,7 +828,58 @@ class App:
         card = _card(dlg, bd=1, padx=20, pady=20)
         card.pack(fill="both", expand=True, padx=14, pady=14)
 
-        # ---- 字体大小（唯一设置项；胶囊按钮组，选中态高亮，即时生效） ----
+        tk.Label(
+            card,
+            text=f"v{self._update_available} 安装包已下载完成",
+            bg=C_CARD, fg=C_TEXT, font=_FONTS.f["head"],
+        ).pack(anchor="w")
+        tk.Label(
+            card,
+            text=path,
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=400, justify="left",
+        ).pack(anchor="w", pady=(8, 14))
+        tk.Label(
+            card,
+            text="请退出当前程序后运行安装包完成更新。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+        ).pack(anchor="w")
+
+        btn_row = tk.Frame(card, bg=C_CARD)
+        btn_row.pack(fill="x", pady=(16, 0))
+
+        def do_open_folder():
+            try:
+                open_in_file_manager(path)
+            except Exception:
+                pass
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+        Pill(btn_row, "打开所在文件夹", C_BRAND, "#ffffff",
+              _FONTS.f["ui"], on_click=do_open_folder,
+              padx=16, pady=6).widget.pack(side="left")
+        Pill(btn_row, "稍后再说", "#eef1f6", C_SUB,
+              _FONTS.f["ui"], on_click=lambda: dlg.destroy(),
+              padx=16, pady=6).widget.pack(side="left", padx=(10, 0))
+
+    def _open_settings(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("设置")
+        dlg.configure(bg=C_PAGE)
+        dlg.geometry("560x330")
+        dlg.resizable(False, False)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+
+        card = _card(dlg, bd=1, padx=20, pady=20)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        # ---- 字体大小（胶囊按钮组，选中态高亮，即时生效） ----
         fs_row = tk.Frame(card, bg=C_CARD)
         fs_row.pack(fill="x")
         tk.Label(fs_row, text="字体大小", bg=C_CARD, fg=C_TEXT,
@@ -770,6 +890,71 @@ class App:
         self._scale_pills = {}
         self._scale_row = fs_row
         self._build_scale_pills()
+
+        # ---- 更新源（自建代理地址；仓库转私有时靠它才能自动更新 + 下载） ----
+        tk.Frame(card, bg=C_CARD, height=18).pack(fill="x")
+
+        tk.Label(card, text="更新源", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(anchor="w")
+        tk.Label(
+            card,
+            text="填自建代理地址（Cloudflare Worker 等）。仓库转私有后，"
+                 "软件靠它才能在界面内查版本并直接下载安装包。留空 = 直连 GitHub（仅公开仓可用）。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=480, justify="left",
+        ).pack(anchor="w", pady=(2, 6))
+
+        src_row = tk.Frame(card, bg=C_CARD)
+        src_row.pack(fill="x")
+        self._update_src_var = tk.StringVar(value=app_config.get_update_source())
+        entry = tk.Entry(
+            src_row, textvariable=self._update_src_var,
+            font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
+            relief="solid", bd=1, highlightthickness=1,
+            highlightcolor=C_BRAND, highlightbackground=C_BORDER,
+        )
+        entry.pack(side="left", fill="x", expand=True, ipady=4)
+        Pill(src_row, "保存并测试", C_BRAND, "#ffffff",
+              _FONTS.f["sub"], on_click=self._save_update_source,
+              padx=12, pady=5).widget.pack(side="left", padx=(8, 0))
+
+        self._settings_hint = tk.Label(
+            card, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            anchor="w", wraplength=480, justify="left",
+        )
+        self._settings_hint.pack(fill="x", pady=(6, 0))
+
+    def _save_update_source(self):
+        """保存更新源地址并立即测试连通性（后台线程，结果回主线程）。"""
+        url = (self._update_src_var.get() or "").strip().rstrip("/")
+        app_config.set_update_source(url)
+        self._settings_hint.configure(text="已保存，正在测试…", fg=C_SUB)
+
+        def worker():
+            try:
+                import requests
+                from .updater import _proxy_headers
+                if not url:
+                    # 清空源 = 回退 GitHub 直连，测一下能不能直连
+                    from .updater import _fetch_latest_tag
+                    tag = _fetch_latest_tag(6.0)
+                    ok = bool(tag)
+                    msg = f"已清空更新源。GitHub 直连{'可用（当前最新 %s）' % tag if ok else '不可用（仓库可能已转私有，请填代理地址）'}"
+                else:
+                    r = requests.get(f"{url}/version", timeout=6.0, headers=_proxy_headers())
+                    if r.status_code == 200:
+                        data = r.json() or {}
+                        ok = True
+                        msg = f"✓ 连接成功，代理源最新版本 v{data.get('version', '?')}"
+                    else:
+                        ok = False
+                        msg = f"✗ 代理返回 HTTP {r.status_code}，请检查地址与密钥"
+            except Exception as e:
+                ok = False
+                msg = f"✗ 连接失败：{type(e).__name__}: {e}"
+            self._job_q.put(("settings_hint", (ok, msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _build_scale_pills(self):
         """渲染字号胶囊组：选中的蓝底白字，未选中白底灰字。"""
@@ -1255,6 +1440,18 @@ class App:
             self._submit_job("translate", data)
         elif kind == "update_found":
             self._show_update_banner(data)
+        elif kind == "settings_hint":
+            ok, msg = data
+            try:
+                self._settings_hint.configure(
+                    text=msg, fg=C_SUCCESS if ok else "#c0392b")
+            except Exception:
+                pass
+        elif kind == "update_progress":
+            got, total = data
+            self._update_download_progress(got, total)
+        elif kind == "update_downloaded":
+            self._update_download_done(data)
         elif kind == "ping_done":
             ok, model = data
             if ok:

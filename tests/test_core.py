@@ -126,3 +126,118 @@ def test_config_key_semantics(tmp_path, monkeypatch):
     # 清除 key（显式空值）→ 离线，不回退内置
     cfg.set_api_key("")
     assert cfg.get_api_key() == ""
+
+
+# ---------------- 更新源配置 ----------------
+
+def test_update_source_config(tmp_path, monkeypatch):
+    """更新源配置读写：存进去能读出来，尾部斜杠会被规整。"""
+    from amazon_translator import config as cfg
+    monkeypatch.setattr(cfg, "config_path", lambda: tmp_path / "config.json")
+
+    # 全新设备 → 空（只用 GitHub 直连）
+    assert cfg.get_update_source() == ""
+    assert cfg.get_update_access_key() == ""
+
+    cfg.set_update_source("https://proxy.example.com/")
+    assert cfg.get_update_source() == "https://proxy.example.com"
+
+    cfg.set_update_access_key("secret-123")
+    assert cfg.get_update_access_key() == "secret-123"
+
+    cfg.set_update_source("")
+    assert cfg.get_update_source() == ""
+
+
+# ---------------- 更新源降级逻辑 ----------------
+
+def test_fetch_tags_prefers_proxy(monkeypatch):
+    """代理源和 GitHub 都可用时，代理源优先（私有仓场景的关键）。"""
+    from amazon_translator import updater
+    monkeypatch.setattr(updater, "_proxy_source", lambda: "https://proxy.example.com")
+    monkeypatch.setattr(updater, "_fetch_tag_from_proxy", lambda base, t: "v9.9.9")
+    monkeypatch.setattr(updater, "_fetch_latest_tag", lambda t: "v2.8.9")
+    tags = updater._fetch_tags(1.0)
+    assert tags[0] == "v9.9.9"
+    assert "v2.8.9" in tags
+
+
+def test_fetch_tags_falls_back_to_github(monkeypatch):
+    """代理源挂了 → 回退 GitHub 直连（公开仓时仍能更新）。"""
+    from amazon_translator import updater
+    monkeypatch.setattr(updater, "_proxy_source", lambda: "https://proxy.example.com")
+    monkeypatch.setattr(updater, "_fetch_tag_from_proxy", lambda base, t: None)
+    monkeypatch.setattr(updater, "_fetch_latest_tag", lambda t: "v2.8.9")
+    tags = updater._fetch_tags(1.0)
+    assert tags == ["v2.8.9"]
+
+
+def test_fetch_tags_empty_when_all_fail(monkeypatch):
+    """两边都挂 → 空列表（静默跳过，不打扰用户）。"""
+    from amazon_translator import updater
+    monkeypatch.setattr(updater, "_proxy_source", lambda: "https://proxy.example.com")
+    monkeypatch.setattr(updater, "_fetch_tag_from_proxy", lambda base, t: None)
+    monkeypatch.setattr(updater, "_fetch_latest_tag", lambda t: None)
+    assert updater._fetch_tags(1.0) == []
+    assert updater.check_latest(1.0) is None
+
+
+def test_check_latest_uses_newer_only(monkeypatch):
+    """代理源版本比当前旧 → 不提示更新。"""
+    from amazon_translator import updater
+    monkeypatch.setattr(updater, "_fetch_tags", lambda t: ["v1.0.0"])
+    assert updater.check_latest(1.0) is None
+
+
+def test_asset_name_for_platform():
+    """当前平台的安装包后缀。"""
+    from amazon_translator import updater
+    assert updater._asset_name_for_platform() in (".exe", ".dmg")
+
+
+def test_resolve_url_from_proxy_picks_platform(monkeypatch):
+    """代理源返回 assets → 按当前平台挑出正确的文件名并拼出下载地址。"""
+    from amazon_translator import updater
+    monkeypatch.setattr(updater, "_proxy_source", lambda: "https://proxy.example.com")
+    monkeypatch.setattr(updater, "_access_key", lambda: "")
+    monkeypatch.setattr(updater, "_proxy_headers", lambda: {})
+    monkeypatch.setattr(updater, "requests", _FakeRequests({
+        "https://proxy.example.com/version": {
+            "version": "2.8.9", "tag": "v2.8.9",
+            "assets": {
+                "windows": {"name": "AmazonTranslator-v2.8.9.exe"},
+                "macos": {"name": "AmazonTranslator-v2.8.9.dmg"},
+            },
+        }
+    }))
+    url = updater._resolve_url_from_proxy("https://proxy.example.com", 5.0)
+    assert url is not None
+    assert "download?asset=" in url
+    expected = "AmazonTranslator-v2.8.9.exe" if os.name == "nt" else "AmazonTranslator-v2.8.9.dmg"
+    assert expected in url
+
+
+class _FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+        self.headers = {}
+        self.text = str(payload)
+
+    def json(self):
+        return self._payload
+
+
+class _FakeRequests:
+    """只够 updater 用的极简 requests 替身。"""
+
+    def __init__(self, routes):
+        self.routes = routes
+        from urllib.parse import quote
+        self.utils = type("U", (), {"quote": staticmethod(quote)})()
+
+    def get(self, url, **kw):
+        if url in self.routes:
+            return _FakeResponse(self.routes[url])
+        return _FakeResponse({"error": "not found"}, status=404)
+
