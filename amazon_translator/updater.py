@@ -1,20 +1,31 @@
 """
-自动更新：查最新版本 + 下载安装包。
+自动更新：查最新版本 + 下载安装包 + 静默安装升级。
 
 支持两种更新源，自动降级：
 1. **自建代理源**（推荐，仓库私有时唯一可行）：Cloudflare Worker 等中转服务，
    服务端持有 GitHub PAT，客户端不含任何凭证。配置项 update_source。
 2. **GitHub 官方直连**：仓库公开时可用。私有仓匿名访问返回 404，静默跳过。
 
+Windows 上装的是 Inno Setup 打的安装包（AmazonTranslator-Setup-<版本>.exe），
+所以更新链是「下载 Setup → SHA-256 校验 → 杀旧实例 → 静默安装 → 拉起新版」，
+不是「下载个 exe 放那让你自己点」。macOS 沿用 dmg：下载后打开所在文件夹，
+由用户拖进「应用程序」（dmg 覆盖 .app 无法可靠自动化，强行做反而容易坏）。
+
 设计原则：
-- 只查、不自动安装（个人工具，弹浏览器/打开文件夹让用户自己点，安全可控）
 - 任何失败（私有仓 404、无网络、超时、限流、代理挂了）都静默返回 None，绝不打扰用户
 - 比较用三元组数字（2.8.10 > 2.8.9），不比较字符串（"2.10" < "2.9" 的坑）
+- 安装包下载完必须过 SHA-256：GitHub API 的 assets[].digest 直接给 sha256，
+  校验不通过就删包不装（更新链任一环被篡改，装包前就拦下）
 """
 from __future__ import annotations
+import hashlib
+import io
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
 from typing import Callable, Optional
 
 import requests
@@ -25,11 +36,13 @@ REPO = "BAO-Ww/amazon-translator"
 RELEASE_URL = f"https://github.com/{REPO}/releases/latest"
 _API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
 
-# 各平台安装包的后缀（Worker /version 返回的 assets 里按平台给出）
-_ASSET_SUFFIX = {
-    "win32": ".exe",
-    "darwin": ".dmg",
-}
+# 安装后的程序路径（Inno Setup 的 DefaultDirName，per-user 安装）
+_WIN_INSTALL_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or "", "Programs", "AmazonTranslator"
+)
+_WIN_EXE_NAME = "AmazonTranslator.exe"
+# 进程名（不含版本号 —— Inno Setup 用 DestName 固定成这个名字）
+_WIN_PROCESS_NAME = "AmazonTranslator.exe"
 
 
 def _log(msg: str):
@@ -146,26 +159,51 @@ def is_newer(latest: str, current: str) -> bool:
         return False
 
 
-# ============================ 下载安装包 ============================
+# ============================ 安装包选包 ============================
 
-def _asset_name_for_platform() -> str:
-    """当前平台期望的安装包后缀。"""
-    return _ASSET_SUFFIX.get(os.name if os.name == "nt" else "sys.platform", ".exe")
+def _asset_kind(name: str) -> str:
+    """按文件名判断资产类型。
+
+    Windows:
+      - AmazonTranslator-Setup-2.9.0.exe → "installer"（Inno Setup 安装包，可静默安装）
+      - AmazonTranslator-v2.9.0.exe       → "portable"（裸 exe，只能手动替换）
+    macOS:
+      - *.dmg → "dmg"
+    """
+    low = name.lower()
+    if low.endswith(".dmg"):
+        return "dmg"
+    if low.endswith(".exe"):
+        if "-setup-" in low:
+            return "installer"
+        return "portable"
+    return "other"
 
 
-def resolve_download_url(timeout: float = 8.0) -> Optional[str]:
-    """拿到当前平台安装包的下载地址。
+def _pick_windows_asset(assets: list[dict]) -> Optional[dict]:
+    """Windows 选包：优先安装包（能静默升级），回退裸 exe。"""
+    exes = [a for a in assets if str(a.get("name") or "").lower().endswith(".exe")]
+    if not exes:
+        return None
+    for a in exes:
+        if _asset_kind(str(a.get("name") or "")) == "installer":
+            return a
+    return exes[0]
 
-    优先自建代理源（私有仓必需），回退 GitHub 官方直链（公开仓可用）。
-    返回 None 表示拿不到。
+
+def resolve_asset(timeout: float = 8.0) -> Optional[dict]:
+    """拿到当前平台该下载哪个安装包。
+
+    返回 {"name","url","size","sha256","kind"}；拿不到返回 None。
+    优先自建代理源（私有仓必需），回退 GitHub 官方直连（公开仓可用）。
     """
     proxy = _proxy_source()
     if proxy:
-        url = _resolve_url_from_proxy(proxy, timeout)
-        if url:
-            return url
+        a = _resolve_asset_from_proxy(proxy, timeout)
+        if a:
+            return a
 
-    # GitHub 官方直链：公开仓时 assets[].browser_download_url 可匿名访问
+    # GitHub 官方直连：公开仓时 assets[].browser_download_url 可匿名访问
     try:
         r = requests.get(
             _API_URL,
@@ -175,20 +213,28 @@ def resolve_download_url(timeout: float = 8.0) -> Optional[str]:
         if r.status_code != 200:
             return None
         data = r.json() or {}
-        suffix = _asset_name_for_platform()
-        for a in data.get("assets") or []:
-            name = str(a.get("name") or "")
-            if name.lower().endswith(suffix.lower()):
-                url = str(a.get("browser_download_url") or "").strip()
-                if url:
-                    return url
+        assets = list(data.get("assets") or [])
+        if os.name == "nt":
+            a = _pick_windows_asset(assets)
+        else:
+            a = next(
+                (x for x in assets
+                 if _asset_kind(str(x.get("name") or "")) == "dmg"),
+                None,
+            )
+        if not a:
+            return None
+        url = str(a.get("browser_download_url") or "").strip()
+        if not url:
+            return None
+        return _asset_info(a["name"], url, a.get("size"), a.get("digest"))
     except Exception as e:
         _log(f"直连 GitHub 取下载地址失败: {type(e).__name__}: {e}")
     return None
 
 
-def _resolve_url_from_proxy(base: str, timeout: float) -> Optional[str]:
-    """从代理源取当前平台安装包的下载地址。"""
+def _resolve_asset_from_proxy(base: str, timeout: float) -> Optional[dict]:
+    """从代理源取当前平台安装包信息（含 sha256）。"""
     try:
         r = requests.get(
             f"{base}/version",
@@ -204,10 +250,10 @@ def _resolve_url_from_proxy(base: str, timeout: float) -> Optional[str]:
         name = str(info.get("name") or "").strip()
         if not name:
             # 没按平台给就按后缀兜底
-            suffix = _asset_name_for_platform()
             for v in assets.values():
-                if str((v or {}).get("name", "")).lower().endswith(suffix.lower()):
+                if _asset_kind(str((v or {}).get("name", ""))) in ("installer", "portable", "dmg"):
                     name = str(v["name"])
+                    info = v
                     break
         if not name:
             return None
@@ -215,26 +261,50 @@ def _resolve_url_from_proxy(base: str, timeout: float) -> Optional[str]:
         url = f"{base}/download?asset={requests.utils.quote(name)}"
         if key:
             url += f"&key={requests.utils.quote(key)}"
-        return url
+        return _asset_info(name, url, info.get("size"), info.get("digest"))
     except Exception as e:
         _log(f"代理源取下载地址失败: {type(e).__name__}: {e}")
         return None
 
+
+def _asset_info(name: str, url: str, size, digest) -> dict:
+    """组装资产信息。digest 形如 "sha256:abcd…" → 只留十六进制部分。"""
+    sha = ""
+    d = str(digest or "").strip().lower()
+    if d.startswith("sha256:"):
+        sha = d[7:].strip()
+    elif len(d) == 64 and all(c in "0123456789abcdef" for c in d):
+        sha = d
+    try:
+        size_int = int(size or 0)
+    except Exception:
+        size_int = 0
+    return {
+        "name": name,
+        "url": url,
+        "size": size_int,
+        "sha256": sha,
+        "kind": _asset_kind(name),
+    }
+
+
+# ============================ 下载安装包 ============================
 
 def download_update(
     dest_dir: Optional[str] = None,
     progress: Optional[Callable[[int, int], None]] = None,
     timeout: float = 20.0,
     version: Optional[str] = None,
-) -> Optional[str]:
-    """下载最新安装包到指定目录，返回落地文件路径；失败返回 None。
+) -> Optional[dict]:
+    """下载最新安装包，返回资产信息（含落地路径）；失败返回 None。
 
     - progress(downloaded_bytes, total_bytes) 用于 UI 进度条
-    - 落地文件名带目标版本号：AmazonTranslator-<新版本>-new.exe
+    - 落地文件名带目标版本号：AmazonTranslator-Setup-<新版本>.exe
     - 先写 .part 临时文件，下完再改名，避免半截文件被当成完整包
+    - 下载完立刻做 SHA-256 校验（期望值来自 GitHub assets[].digest），不过就删包
     """
-    url = resolve_download_url(timeout=timeout)
-    if not url:
+    asset = resolve_asset(timeout=timeout)
+    if not asset:
         _log("无法解析下载地址（代理源与 GitHub 直连均失败）")
         return None
 
@@ -245,14 +315,15 @@ def download_update(
 
     # 版本号：优先用传入的（最新版本），否则用当前版本（一般是没查到新版的情况）
     ver = (version or "").strip() or __version__
-    suffix = _asset_name_for_platform()
-    final_path = os.path.join(dest_dir, f"AmazonTranslator-{ver}-new{suffix}")
+    suffix = ".dmg" if asset["kind"] == "dmg" else ".exe"
+    stem = os.path.splitext(asset["name"])[0] or f"AmazonTranslator-{ver}"
+    final_path = os.path.join(dest_dir, f"{stem}{suffix}")
     part_path = final_path + ".part"
 
     try:
-        with requests.get(url, stream=True, timeout=timeout) as r:
+        with requests.get(asset["url"], stream=True, timeout=timeout) as r:
             if r.status_code != 200:
-                _log(f"下载返回 HTTP {r.status_code}: {url[:120]}")
+                _log(f"下载返回 HTTP {r.status_code}: {asset['url'][:120]}")
                 return None
             total = int(r.headers.get("Content-Length") or 0)
             got = 0
@@ -269,7 +340,6 @@ def download_update(
                             pass
         os.replace(part_path, final_path)
         _log(f"安装包已下载: {final_path}（{got} 字节）")
-        return final_path
     except Exception as e:
         _log(f"下载失败: {type(e).__name__}: {e}")
         try:
@@ -278,6 +348,157 @@ def download_update(
         except Exception:
             pass
         return None
+
+    # SHA-256 校验：期望值来自 GitHub assets[].digest，校验不过绝不安装
+    expected = asset.get("sha256") or ""
+    if expected:
+        if not verify_sha256(final_path, expected):
+            _log("安装包 SHA-256 校验失败，已删除不安装")
+            try:
+                os.remove(final_path)
+            except Exception:
+                pass
+            return None
+        _log("安装包 SHA-256 校验通过")
+
+    asset = dict(asset)
+    asset["path"] = final_path
+    asset["version"] = ver
+    return asset
+
+
+def verify_sha256(path: str, expected: str) -> bool:
+    """校验文件 SHA-256。expected 为空（云端没给校验值）时一律放行。"""
+    expected = (expected or "").strip().lower()
+    if not expected:
+        return True
+    try:
+        h = hashlib.sha256()
+        with io.open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        got = h.hexdigest()
+        if got != expected:
+            _log(f"SHA-256 不匹配: want={expected[:16]}… got={got[:16]}…")
+            return False
+        return True
+    except Exception as e:
+        _log(f"SHA-256 校验异常: {type(e).__name__}: {e}")
+        return False
+
+
+# ============================ 安装 / 升级 ============================
+
+def is_installed_instance() -> bool:
+    """当前运行的 exe 是否是「安装版」（装在 %LOCALAPPDATA%\\Programs 下）。
+
+    便携版（用户自己把 exe 放别处）返回 False —— 那种情况不自动静默安装，
+    避免把用户的程序"搬家"到程序目录，只提示手动运行安装包。
+    """
+    if os.name != "nt":
+        return False
+    try:
+        exe = os.path.abspath(sys.executable)  # type: ignore[name-defined]
+        base = os.path.abspath(_WIN_INSTALL_DIR)
+        return os.path.dirname(exe).lower() == base.lower()
+    except Exception:
+        return False
+
+
+def install_update(asset: dict) -> bool:
+    """把下载好的安装包装上。
+
+    Windows 安装版：写一个独立 .cmd 帮助进程 → 杀旧实例 → 静默安装 → 拉起新版。
+    本进程随后 os._exit 让位（安装器要覆盖本 exe，文件被占用会失败）。
+    返回 False 表示无法自动安装，调用方应改为提示用户手动运行。
+    """
+    if os.name != "nt":
+        return False
+    path = str(asset.get("path") or "")
+    if not path or not os.path.exists(path):
+        return False
+    if asset.get("kind") != "installer":
+        # 裸 exe 装不了（不是安装包），交给用户手动处理
+        return False
+    return _launch_silent_install(path)
+
+
+def _build_update_bat(setup_path: str, tmp: str) -> list[str]:
+    """生成更新帮助进程的批处理命令（纯函数，便于单测）。
+
+    顺序：等 2 秒 → 杀旧实例 → 再等 2 秒放句柄 → 静默安装 → 结束。
+
+    ⚠ 这里**故意不写 start "new.exe"**：cmd 退出时会把 console 附着的子进程一起杀掉
+    （实测：cmd /c start 起的 GUI，cmd 一退出进程就没了；PowerShell Start-Process、
+    wscript 同样会被连带带走）。而且 Inno 的 postinstall 已经在装完后启动了新版，
+    bat 再 start 一个会跟它抢单实例锁 —— 先拿到锁的活下来、后拿到的被单实例逻辑踢掉
+    退出，最后 cmd 退出再把活下来的那个带走，结果两个都死。
+    所以启动新版这一件事，**只交给 Inno Setup 的 [Run] postinstall**（实测可靠）。
+    """
+    logf = os.path.join(tmp, "AmazonTranslator-Update.log")
+    setlog = os.path.join(tmp, "AmazonTranslator-Setup.log")
+    q = lambda p: '"' + p + '"'
+    return [
+        "@echo off",
+        "echo [%date% %time%] update helper start > " + q(logf),
+        "ping -n 3 127.0.0.1 >nul",
+        "taskkill /F /IM " + _WIN_PROCESS_NAME + " >>" + q(logf) + " 2>&1",
+        "echo taskkill rc=%errorlevel% >> " + q(logf),
+        "ping -n 4 127.0.0.1 >nul",
+        q(setup_path) + " /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="
+        + q(setlog) + " >>" + q(logf) + " 2>&1",
+        "echo setup rc=%errorlevel% >> " + q(logf),
+        "echo [%date% %time%] update helper done >> " + q(logf),
+    ]
+
+
+def _launch_silent_install(setup_path: str) -> bool:
+    """起一个脱离本进程的 cmd 帮助进程，执行「杀旧实例 → 静默安装 → 拉起新版」。
+
+    踩过的坑（都照 ModelLookup 的成熟做法规避）：
+    - 用独立 .cmd 而不是 cmd /c 单行长命令：多层引号经 list2cmdline 转义后
+      cmd 的引号剥离规则会把命令行搞乱 → 安装器从未运行（TEMP 无 /LOG 文件实锤）。
+    - .cmd 必须用 mbcs（Windows ANSI/GBK）写：用 ascii+ignore 的话，中文用户名
+      机器上 TEMP/安装路径里的中文会被静默剥掉 → taskkill/setup 变无效命令，
+      自更新永远失败且毫无感知。
+    - CREATE_NO_WINDOW：全程不弹黑色控制台窗口。
+    - 清掉 _PYI_* / _MEIPASS2：PyInstaller 6.22.x 引导器会校验父进程，
+      带脏环境会弹 Security validation failure 起不来。
+    - 安装器 InitializeSetup 里另有一次 taskkill（双保险），且 /LOG 留痕。
+    """
+    tmp = os.environ.get("TEMP") or tempfile.gettempdir()
+    bat = os.path.join(tmp, "at_update.cmd")
+    batlines = _build_update_bat(setup_path, tmp)
+    try:
+        with io.open(bat, "w", encoding="mbcs", errors="strict") as f:
+            f.write("\r\n".join(batlines) + "\r\n")
+    except Exception as e:
+        _log(f"写更新批处理失败: {type(e).__name__}: {e}")
+        return False
+
+    try:
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not (k.startswith("_PYI") or k == "_MEIPASS2")
+        }
+        subprocess.Popen(
+            ["cmd", "/d", "/c", bat],
+            creationflags=0x08000000,   # CREATE_NO_WINDOW
+            env=clean_env,
+        )
+    except Exception as e:
+        _log(f"启动更新帮助进程失败: {type(e).__name__}: {e}")
+        return False
+
+    _log("更新帮助进程已启动，软件即将关闭并静默安装新版")
+    time.sleep(1.5)   # 帮助进程先起来，本进程再退
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)      # 让位给安装器（正常会被 taskkill 杀掉，这里是兜底）
+    except Exception:
+        pass
+    return True
 
 
 def open_in_file_manager(path: str):

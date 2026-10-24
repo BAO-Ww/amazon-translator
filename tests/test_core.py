@@ -189,14 +189,72 @@ def test_check_latest_uses_newer_only(monkeypatch):
     assert updater.check_latest(1.0) is None
 
 
-def test_asset_name_for_platform():
-    """当前平台的安装包后缀。"""
+def test_asset_kind_classification():
+    """按文件名区分：安装包（可静默升级）/ 便携裸 exe / mac dmg。"""
     from amazon_translator import updater
-    assert updater._asset_name_for_platform() in (".exe", ".dmg")
+    assert updater._asset_kind("AmazonTranslator-Setup-2.9.0.exe") == "installer"
+    assert updater._asset_kind("AmazonTranslator-v2.9.0.exe") == "portable"
+    assert updater._asset_kind("AmazonTranslator-macOS-v2.9.0.dmg") == "dmg"
+    assert updater._asset_kind("checksum.txt") == "other"
 
 
-def test_resolve_url_from_proxy_picks_platform(monkeypatch):
-    """代理源返回 assets → 按当前平台挑出正确的文件名并拼出下载地址。"""
+def test_pick_windows_asset_prefers_installer():
+    """Windows 选包：优先安装包（能静默升级），没有才回退裸 exe。"""
+    from amazon_translator import updater
+    assets = [
+        {"name": "AmazonTranslator-v2.9.0.exe"},
+        {"name": "AmazonTranslator-Setup-2.9.0.exe"},
+    ]
+    assert updater._pick_windows_asset(assets)["name"] == "AmazonTranslator-Setup-2.9.0.exe"
+    only_portable = [{"name": "AmazonTranslator-v2.9.0.exe"}]
+    assert updater._pick_windows_asset(only_portable)["name"] == "AmazonTranslator-v2.9.0.exe"
+    assert updater._pick_windows_asset([]) is None
+
+
+def test_asset_info_extracts_sha256():
+    """GitHub 的 digest 字段 "sha256:xxx" → 抽出纯 hex；没有则空串（跳过校验）。"""
+    from amazon_translator import updater
+    info = updater._asset_info("AmazonTranslator-Setup-2.9.0.exe", "https://x/y.exe",
+                               100, "sha256:abc123")
+    assert info["sha256"] == "abc123"
+    assert info["kind"] == "installer"
+    assert info["size"] == 100
+    assert updater._asset_info("a.exe", "u", 1, None)["sha256"] == ""
+    assert updater._asset_info("a.exe", "u", 1, "")["sha256"] == ""
+
+
+def test_verify_sha256(tmp_path):
+    """SHA-256 校验：对则通过，错则拒绝；期望值为空时放行（不卡住用户）。"""
+    import hashlib
+    from amazon_translator import updater
+    p = tmp_path / "a.bin"
+    p.write_bytes(b"hello world")
+    good = hashlib.sha256(b"hello world").hexdigest()
+    assert updater.verify_sha256(str(p), good) is True
+    assert updater.verify_sha256(str(p), "0" * 64) is False
+    assert updater.verify_sha256(str(p), "") is True
+
+
+def test_update_bat_has_kill_and_silent_install():
+    """更新批处理：先杀旧实例、再静默安装，且不含 start（cmd 退出会连带杀掉 start 起的进程）。"""
+    from amazon_translator import updater
+    setup = "C:/Users/中文用户/Downloads/AmazonTranslator-Setup-2.9.0.exe"
+    tmp = "C:/Users/中文用户/AppData/Local/Temp"
+    lines = updater._build_update_bat(setup, tmp)
+    text = "\n".join(lines)
+    # 杀旧实例必须在安装之前
+    assert text.index("taskkill") < text.index("/VERYSILENT")
+    # 静默安装参数齐全
+    assert "/VERYSILENT" in text and "/SUPPRESSMSGBOXES" in text and "/NORESTART" in text
+    # 路径带引号（含中文的路径也不会被 cmd 拆错）
+    assert '"%s"' % setup in text
+    # 绝不能有 start：cmd 退出时会连带杀掉 start 起来的 GUI 进程；
+    # 拉起新版由 Inno Setup 的 [Run] postinstall 负责（实测可靠）
+    assert 'start ""' not in text, text
+    assert "if exist" not in text.lower(), text
+    assert lines[0] == "@echo off"
+def test_resolve_asset_from_proxy_picks_platform(monkeypatch):
+    """代理源返回 assets → 按当前平台挑出安装包并拼出下载地址。"""
     from amazon_translator import updater
     monkeypatch.setattr(updater, "_proxy_source", lambda: "https://proxy.example.com")
     monkeypatch.setattr(updater, "_access_key", lambda: "")
@@ -205,16 +263,19 @@ def test_resolve_url_from_proxy_picks_platform(monkeypatch):
         "https://proxy.example.com/version": {
             "version": "2.8.9", "tag": "v2.8.9",
             "assets": {
-                "windows": {"name": "AmazonTranslator-v2.8.9.exe"},
-                "macos": {"name": "AmazonTranslator-v2.8.9.dmg"},
+                "windows": {"name": "AmazonTranslator-Setup-2.8.9.exe",
+                            "digest": "sha256:deadbeef"},
+                "macos": {"name": "AmazonTranslator-macOS-v2.8.9.dmg"},
             },
         }
     }))
-    url = updater._resolve_url_from_proxy("https://proxy.example.com", 5.0)
-    assert url is not None
-    assert "download?asset=" in url
-    expected = "AmazonTranslator-v2.8.9.exe" if os.name == "nt" else "AmazonTranslator-v2.8.9.dmg"
-    assert expected in url
+    asset = updater._resolve_asset_from_proxy("https://proxy.example.com", 5.0)
+    assert asset is not None
+    assert "download?asset=" in asset["url"]
+    assert asset["sha256"] == "deadbeef"
+    expected = ("AmazonTranslator-Setup-2.8.9.exe" if os.name == "nt"
+                else "AmazonTranslator-macOS-v2.8.9.dmg")
+    assert expected in asset["url"]
 
 
 class _FakeResponse:

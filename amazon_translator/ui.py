@@ -26,6 +26,7 @@ from . import config as app_config
 from . import __version__
 from .updater import (
     check_latest, RELEASE_URL, download_update, open_in_file_manager,
+    install_update, is_installed_instance,
 )
 from .applog import setup_logger
 
@@ -754,11 +755,11 @@ class App:
                     self._update_last_pct = pct
                 self._job_q.put(("update_progress", (got, total)))
             try:
-                path = download_update(progress=on_progress, version=self._update_available)
+                asset = download_update(progress=on_progress, version=self._update_available)
             except Exception as e:
                 self.log.warning("下载新版本异常: %s: %s", type(e).__name__, e)
-                path = None
-            self._job_q.put(("update_downloaded", path))
+                asset = None
+            self._job_q.put(("update_downloaded", asset))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -776,7 +777,7 @@ class App:
         self._update_available = latest
         try:
             self._status_lbl.configure(
-                text=f"🆕 新版本 v{latest} 可用，点击下载", fg=C_BRAND_PR)
+                text=f"🆕 新版本 v{latest} 可用，点击升级", fg=C_BRAND_PR)
             if self._status_clear_after:
                 try: self.root.after_cancel(self._status_clear_after)
                 except Exception: pass
@@ -800,20 +801,57 @@ class App:
         except Exception:
             pass
 
-    def _update_download_done(self, path):
-        """下载完成：弹窗告知路径，一键打开所在文件夹。"""
+    def _update_download_done(self, asset):
+        """下载完成：能自动装就静默升级，否则弹窗让用户手动运行安装包。"""
         self._update_downloading = False
-        if not path:
+        if not asset:
             self._flash_status("新版本下载失败，请检查网络或更新源配置", color="#c0392b")
             self.log.warning("新版本下载失败")
             return
 
+        path = str(asset.get("path") or "")
         self._update_dl_path = path
-        self.log.info("新版本已下载: %s", path)
+        self.log.info("新版本已下载: %s（类型 %s）", path, asset.get("kind"))
+
+        # 安装版 + 安装包 → 静默安装：杀旧实例 → 装 → 自动重开，用户什么都不用做
+        if asset.get("kind") == "installer" and is_installed_instance():
+            try:
+                self._status_lbl.configure(
+                    text="⚙ 正在安装新版，软件即将关闭…", fg=C_BRAND_PR)
+            except Exception:
+                pass
+            threading.Thread(
+                target=self._do_silent_install, args=(asset,), daemon=True).start()
+            return
+
+        # 便携版 / macOS dmg → 只能手动处理
         try:
             self._status_lbl.configure(text="✅ 新版本已下载", fg=C_SUCCESS)
         except Exception:
             pass
+        self._show_update_ready_dialog(asset)
+
+    def _do_silent_install(self, asset):
+        """静默安装（worker 线程）。
+
+        install_update 成功后会起独立帮助进程并 os._exit(0) 让位给安装器
+        （安装器要覆盖本 exe，文件被占用会失败）。
+        """
+        try:
+            ok = install_update(asset)
+        except Exception as e:
+            self.log.warning("静默安装失败: %s: %s", type(e).__name__, e)
+            ok = False
+        if not ok:
+            self._job_q.put(("update_install_failed", asset))
+
+    def _show_update_ready_dialog(self, asset):
+        """弹窗告知安装包位置，一键打开所在文件夹（便携版 / macOS 手动升级路径）。"""
+        path = str(asset.get("path") or "")
+        kind = str(asset.get("kind") or "")
+        tip = ("请退出当前程序后运行安装包完成更新。"
+               if kind == "installer"
+               else "请退出当前程序后，把 dmg 里的「亚马逊翻译」拖进「应用程序」完成更新。")
 
         dlg = tk.Toplevel(self.root)
         dlg.title("新版本已下载")
@@ -841,8 +879,9 @@ class App:
         ).pack(anchor="w", pady=(8, 14))
         tk.Label(
             card,
-            text="请退出当前程序后运行安装包完成更新。",
+            text=tip,
             bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=400, justify="left",
         ).pack(anchor="w")
 
         btn_row = tk.Frame(card, bg=C_CARD)
@@ -1452,6 +1491,9 @@ class App:
             self._update_download_progress(got, total)
         elif kind == "update_downloaded":
             self._update_download_done(data)
+        elif kind == "update_install_failed":
+            # 静默安装没起来 → 退回手动路径（弹窗让用户自己运行安装包）
+            self._show_update_ready_dialog(data)
         elif kind == "ping_done":
             ok, model = data
             if ok:

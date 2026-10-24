@@ -12,8 +12,9 @@ const RELEASE = {
   body: "release notes",
   html_url: "https://github.com/BAO-Ww/amazon-translator/releases/tag/v2.9.0",
   assets: [
-    { id: 111, name: "AmazonTranslator-v2.9.0.exe", size: 27307700 },
-    { id: 222, name: "AmazonTranslator-macOS-v2.9.0.dmg", size: 28000000 },
+    { id: 111, name: "AmazonTranslator-v2.9.0.exe", size: 27307700, digest: "sha256:aaaa1111" },
+    { id: 444, name: "AmazonTranslator-Setup-2.9.0.exe", size: 29000000, digest: "sha256:bbbb2222" },
+    { id: 222, name: "AmazonTranslator-macOS-v2.9.0.dmg", size: 28000000, digest: "sha256:cccc3333" },
     { id: 333, name: "some-checksum.txt", size: 42 },
   ],
 };
@@ -73,7 +74,8 @@ function check(name, cond, extra = "") {
   r = await worker.fetch(new Request("https://w.example.com/version"), {});
   j = await r.json();
   check("/version 返回版本号", j.version === "2.9.0" && j.tag === "v2.9.0", JSON.stringify(j.version));
-  check("/version 挑出 windows 包", j.assets?.windows?.name === "AmazonTranslator-v2.9.0.exe", JSON.stringify(j.assets?.windows));
+  check("/version 优先挑安装包（可静默升级）", j.assets?.windows?.name === "AmazonTranslator-Setup-2.9.0.exe", JSON.stringify(j.assets?.windows));
+  check("/version 带上 sha256 供客户端校验", j.assets?.windows?.digest === "sha256:bbbb2222", JSON.stringify(j.assets?.windows?.digest));
   check("/version 挑出 macos 包", j.assets?.macos?.name === "AmazonTranslator-macOS-v2.9.0.dmg", JSON.stringify(j.assets?.macos));
   check("/version 不把 txt 当安装包", !j.assets?.windows?.name?.endsWith(".txt"));
 

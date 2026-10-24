@@ -71,16 +71,35 @@ async function fetchLatestRelease() {
   return { ok: true, data: await res.json() };
 }
 
-/** 从 release 里挑出各平台安装包 */
+/** 资产打包成统一结构（带 digest = sha256，客户端下载后校验完整性） */
+function packAsset(a) {
+  return {
+    name: a.name,
+    size: a.size || 0,
+    id: a.id,
+    digest: a.digest || "",
+  };
+}
+
+/**
+ * 从 release 里挑出各平台安装包。
+ * 选包规则必须与客户端 amazon_translator/updater.py 一致：
+ *   Windows 优先 AmazonTranslator-Setup-*.exe（安装包，能静默升级），
+ *   回退 AmazonTranslator-v*.exe（裸 exe，只能手动替换）。
+ */
 function pickAssets(release) {
   const out = {};
-  for (const a of release.assets || []) {
-    const name = (a.name || "").toLowerCase();
-    if (name.endsWith(".exe") && !out.windows) {
-      out.windows = { name: a.name, size: a.size, id: a.id };
-    } else if ((name.endsWith(".dmg") || name.endsWith(".zip")) && !out.macos) {
-      out.macos = { name: a.name, size: a.size, id: a.id };
-    }
+  const assets = release.assets || [];
+  const exes = assets.filter((a) => (a.name || "").toLowerCase().endsWith(".exe"));
+  const setup = exes.find((a) => (a.name || "").toLowerCase().includes("-setup-"));
+  if (setup) {
+    out.windows = packAsset(setup);
+  } else if (exes[0]) {
+    out.windows = packAsset(exes[0]);
+  }
+  const mac = assets.find((a) => (a.name || "").toLowerCase().endsWith(".dmg"));
+  if (mac) {
+    out.macos = packAsset(mac);
   }
   return out;
 }

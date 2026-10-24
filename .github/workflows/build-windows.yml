@@ -40,7 +40,12 @@ jobs:
             V="v$(python -c 'from amazon_translator import __version__; print(__version__)')"
           fi
           echo "VERSION=$V" >> $GITHUB_ENV
-          echo "version: $V"
+          # 不带 v 的纯数字版本（Inno Setup 用）
+          echo "VERSION_NUM=${V#v}" >> $GITHUB_ENV
+          # 4 段数字版本（Windows 文件属性 VersionInfoVersion 要求 a.b.c.d）
+          IFS=. read -r a b c d <<< "${V#v}"
+          echo "VERSION_NUM4=${a:-0}.${b:-0}.${c:-0}.${d:-0}" >> $GITHUB_ENV
+          echo "version: $V / num: ${V#v}"
 
       - name: Unit tests (纯逻辑，不碰网络/GUI)
         run: python -m pytest tests -q
@@ -86,6 +91,36 @@ jobs:
         shell: bash
         run: mv "dist/AmazonTranslator.exe" "dist/AmazonTranslator-${VERSION}.exe"
 
+      # ---- 安装包（Inno Setup 6）----
+      - name: Install Inno Setup 6.7.3
+        id: inno
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe'
+          Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\innosetup.exe"
+          Start-Process -FilePath "$env:TEMP\innosetup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait
+          # 装到哪个目录取决于是不是管理员装的，三个常见位置都探一遍
+          $cands = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup 没装上：找不到 ISCC.exe' }
+          Write-Host "ISCC = $iscc"
+          "iscc=$iscc" >> $env:GITHUB_OUTPUT
+
+      - name: 编译安装包（Inno Setup）
+        # 版本号用 ${{ env.VERSION_NUM }}（GitHub 先替换成字面量，绕开 pwsh 取不到 $VERSION 的坑）
+        working-directory: installer
+        shell: pwsh
+        run: |
+          & "${{ steps.inno.outputs.iscc }}" `
+            "/DMyAppVer=${{ env.VERSION_NUM }}" `
+            "/DMyAppVerNum=${{ env.VERSION_NUM4 }}" amazontranslator.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败：$LASTEXITCODE" }
+          Get-ChildItem ..\dist_installer
+
       # 注意：Windows runner 默认 shell 是 pwsh，"$VERSION" 在 PS 里取不到环境变量
       # （要 $env:VERSION），所以这里强制 bash，跟 macOS 保持一致
       - name: Create release if missing
@@ -99,3 +134,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$VERSION" "dist/AmazonTranslator-${VERSION}.exe" --clobber
+
+      # ⚠ 附件文件名必须是纯 ASCII：GitHub Releases 会把中文名「消毒」掉
+      #   （实测 型号查询-安装包-v2.1.exe → -.-v2.1.exe），所以这里用英文名。
+      - name: Upload installer to Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$VERSION" "dist_installer/AmazonTranslator-Setup-${{ env.VERSION_NUM }}.exe" --clobber
