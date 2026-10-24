@@ -86,12 +86,16 @@ jobs:
         shell: bash
         run: mv "dist/AmazonTranslator.exe" "dist/AmazonTranslator-${VERSION}.exe"
 
+      # 注意：Windows runner 默认 shell 是 pwsh，"$VERSION" 在 PS 里取不到环境变量
+      # （要 $env:VERSION），所以这里强制 bash，跟 macOS 保持一致
       - name: Create release if missing
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$VERSION" --title "$VERSION" --generate-notes --verify-tag || echo "release already exists"
+        run: gh release create "$VERSION" --title "$VERSION" --generate-notes --verify-tag || true
 
       - name: Upload exe to Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$VERSION" "dist/AmazonTranslator-${VERSION}.exe" --clobber
