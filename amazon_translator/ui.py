@@ -869,7 +869,7 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title("设置")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("560x330")
+        dlg.geometry("560x300")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
