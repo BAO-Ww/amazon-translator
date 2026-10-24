@@ -21,10 +21,12 @@
 from __future__ import annotations
 import re
 import json
+import time
+import threading
 import requests
 
 DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
-DEFAULT_MODEL = "glm-4-flash"
+DEFAULT_MODEL = "glm-4-flash-250414"
 
 _SYSTEM = (
     "你是亚马逊跨境电商选品专家，精通英文产品标题的中文翻译与三档精准关键词提炼。"
@@ -107,6 +109,62 @@ def _normalize(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip().lower())
 
 
+# ---------------------- LLM 结果缓存 ----------------------
+def _llm_cache_path():
+    from .config import config_dir
+    return config_dir() / "llm_cache.json"
+
+
+class _LLMCache:
+    """LLM 结果缓存（key = model::标题）：重复标题直接返回上次结果，
+    省免费额度且保证同一标题输出稳定。LRU 上限 500 条。"""
+
+    _LIMIT = 500
+    _LOCK = threading.Lock()
+
+    def __init__(self):
+        self.path = _llm_cache_path()
+        self._data: dict = {}
+        try:
+            if self.path.exists():
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._data = raw
+        except Exception:
+            self._data = {}
+
+    @staticmethod
+    def _key(model: str, title: str) -> str:
+        return f"{model}::{_normalize(title)}"
+
+    def get(self, model: str, title: str):
+        k = self._key(model, title)
+        with self._LOCK:
+            hit = self._data.get(k)
+        if isinstance(hit, dict) and hit.get("translation") and isinstance(hit.get("kws"), dict):
+            return hit
+        return None
+
+    def put(self, model: str, title: str, value: dict):
+        k = self._key(model, title)
+        with self._LOCK:
+            if k not in self._data and len(self._data) >= self._LIMIT:
+                cut = max(1, self._LIMIT // 10)
+                for old in list(self._data.keys())[:cut]:
+                    self._data.pop(old, None)
+            self._data[k] = value
+            try:
+                self.path.write_text(
+                    json.dumps(self._data, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
+
+_LLM_CACHE = _LLMCache()
+
+
 class LLMError(RuntimeError):
     pass
 
@@ -136,7 +194,26 @@ class LLMClient:
         if not title:
             raise LLMError("标题为空")
 
-        content = self._chat(title)
+        # 缓存命中：同一标题直接返回上次结果（省额度 + 输出稳定）
+        cached = _LLM_CACHE.get(self.model, title)
+        if cached:
+            return cached["translation"], cached["kws"], cached.get("kw_zh", {})
+
+        # 失败重试 1 次（网络抖动 / 偶发 5xx，别一次就落离线兜底）
+        last_err: Exception | None = None
+        content = ""
+        for attempt in (1, 2):
+            try:
+                content = self._chat(title)
+                last_err = None
+                break
+            except LLMError as e:
+                last_err = e
+                if attempt == 1:
+                    time.sleep(1.0)
+        if last_err is not None:
+            raise last_err
+
         translation, kws_by_tier, kw_zh = self._parse(content, title)
 
         if not translation:
@@ -145,7 +222,30 @@ class LLMClient:
         if total == 0:
             raise LLMError("大模型未返回有效关键词")
 
+        _LLM_CACHE.put(self.model, title, {
+            "translation": translation, "kws": kws_by_tier, "kw_zh": kw_zh,
+        })
         return translation, kws_by_tier, kw_zh
+
+    # ------------------------------------------------------------------
+    def ping(self) -> bool:
+        """轻量连通性测试（一次 max_tokens=1 的极小请求），成功 True / 失败 False。"""
+        url = f"{self.base_url}/chat/completions"
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+            "temperature": 0,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            r = requests.post(url, json=payload, headers=headers, timeout=8)
+            return r.status_code == 200
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------
     def _chat(self, title: str) -> str:

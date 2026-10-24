@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import os
 import re
+import io
 import sys
 import time
+import base64
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, font as tkfont
+from PIL import Image, ImageDraw
 
 from .translator import Translator
 from .keywords import extract_keywords_tiered
@@ -101,15 +104,65 @@ else:
     _FONT_UI = "Microsoft YaHei UI"
     _FONT_MONO = "Consolas"
 
-FONT_UI   = (_FONT_UI, 15)
-FONT_H    = (_FONT_UI, 24, "bold")
-FONT_SUB  = (_FONT_UI, 14)
-FONT_BTN  = (_FONT_UI, 15, "bold")
-FONT_BIG  = (_FONT_UI, 21, "bold")
-FONT_MONO = (_FONT_MONO, 17)
-FONT_CHIP = (_FONT_UI, 15)
 
-APP_VERSION = "v2.8.7"
+class _Fonts:
+    """命名字体管理：全部控件共享 tkfont.Font 对象，
+    set_scale() 改 size 后所有原生控件即时刷新（Pill 胶囊单独 refresh_all）。"""
+
+    # 名称 -> (基准字号, 是否粗体)；scale=1.0 即 v2.8.6 放大后的现状
+    _BASE = {
+        "ui":    (15, False),   # 通用 label
+        "sub":   (14, False),   # 小字/说明
+        "mono":  (17, False),   # 输入框（原文/译文/URL/Key）
+        "head":  (15, True),    # 卡片小标题（原文/译文/三档头）
+        "kwhd":  (17, True),    # 关键词区大标题
+        "title": (20, True),    # 设置框标题
+        "btn":   (15, True),    # 胶囊按钮文字
+        "chip":  (13, False),   # 关键词胶囊文字
+    }
+
+    # 缩放 < 1.0 时这些字体自动加粗（小字号细字发虚，加粗保可读）
+    _BOLD_WHEN_SMALL = ("ui", "sub", "chip")
+
+    def __init__(self):
+        # 读持久化缩放
+        try:
+            scale = float(app_config.load_config().get("font_scale", 1.0))
+        except Exception:
+            scale = 1.0
+        self.scale = max(0.5, min(2.0, scale))
+        self.f = {}
+        for key, (base, bold) in self._BASE.items():
+            self.f[key] = tkfont.Font(
+                family=_FONT_UI if key != "mono" else _FONT_MONO,
+                size=self._sz(base),
+            )
+        self._apply()
+
+    def _sz(self, base: float) -> int:
+        return max(9, round(base * self.scale))
+
+    def _apply(self):
+        for key, (base, bold) in self._BASE.items():
+            weight = "bold" if (bold or (self.scale < 1.0 and key in self._BOLD_WHEN_SMALL)) else "normal"
+            self.f[key].configure(size=self._sz(base), weight=weight)
+
+    def set_scale(self, scale: float):
+        self.scale = max(0.5, min(2.0, scale))
+        self._apply()
+
+
+_FONTS = None
+
+
+def _init_fonts():
+    global _FONTS
+    if _FONTS is None:
+        _FONTS = _Fonts()
+    return _FONTS
+
+
+APP_VERSION = "v2.8.8"
 
 
 # ===================== 资源路径 =====================
@@ -143,109 +196,7 @@ def _tier_card(parent, accent_bg, tier_bg, pady=10):
     return wrap, body
 
 
-# ===================== 主按钮（不用 Canvas） =====================
-def _primary_button(parent, text, command, width=None):
-    """主蓝按钮：tk.Button flat，无需 Canvas 自绘"""
-    btn = tk.Button(
-        parent, text=text, command=command,
-        bg=C_BRAND, fg="#ffffff",
-        activebackground=C_BRAND_PR, activeforeground="#ffffff",
-        relief="flat", bd=0, highlightthickness=0,
-        font=FONT_BTN, padx=20, pady=8, cursor="hand2",
-        width=width,
-    )
-
-    def on_enter(_):
-        try: btn.configure(bg=C_BRAND_HV)
-        except Exception: pass
-
-    def on_leave(_):
-        try: btn.configure(bg=C_BRAND)
-        except Exception: pass
-
-    btn.bind("<Enter>", on_enter)
-    btn.bind("<Leave>", on_leave)
-    return btn
-
-
-def _ghost_button(parent, text, command, width=None):
-    """次按钮：白底+蓝字+细边"""
-    btn = tk.Button(
-        parent, text=text, command=command,
-        bg="#ffffff", fg=C_BRAND,
-        activebackground="#eef2f7", activeforeground=C_BRAND_PR,
-        relief="flat", bd=0, highlightthickness=1,
-        highlightbackground=C_BORDER,
-        font=(_FONT_UI, 15), padx=16, pady=6, cursor="hand2",
-        width=width,
-    )
-
-    def on_enter(_):
-        try: btn.configure(bg=C_CARD_HOVER)
-        except Exception: pass
-
-    def on_leave(_):
-        try: btn.configure(bg="#ffffff")
-        except Exception: pass
-
-    btn.bind("<Enter>", on_enter)
-    btn.bind("<Leave>", on_leave)
-    return btn
-
-
-def _inline_link(parent, text, command, color=C_BRAND):
-    """蓝色文字链接"""
-    lbl = tk.Label(
-        parent, text=text, bg=C_CARD, fg=color,
-        font=(_FONT_UI, 15), cursor="hand2",
-    )
-
-    def _go(_):
-        command()
-
-    lbl.bind("<Button-1>", _go)
-    return lbl
-
-
-# ===================== Chip =====================
-def _chip(parent, text, bg, fg, on_click=None, copy_text=None):
-    """色块 chip：tk.Button flat，bg=tier 颜色，hover 加深。
-    text=显示文本（可含中文翻译），copy_text=点击后复制的文本（默认=text）。
-    注意：内层回调函数不能叫 on_click（会遮盖外层参数，导致无限递归不触发实际复制）。"""
-    btn = tk.Button(
-        parent, text=text,
-        bg=bg, fg=fg,
-        activebackground=bg, activeforeground=fg,
-        relief="flat", bd=0, highlightthickness=0,
-        font=FONT_CHIP, padx=12, pady=4, cursor="hand2",
-        justify="left",
-    )
-    _copy = copy_text if copy_text is not None else text
-
-    def _handler(_evt):
-        if on_click:
-            try:
-                on_click(btn, _copy, text)
-            except Exception:
-                pass
-
-    btn.bind("<Button-1>", _handler)
-
-    darker = _darker(bg, 0.9)
-
-    def on_enter(_):
-        try: btn.configure(bg=darker)
-        except Exception: pass
-
-    def on_leave(_):
-        try: btn.configure(bg=bg)
-        except Exception: pass
-
-    btn.bind("<Enter>", on_enter)
-    btn.bind("<Leave>", on_leave)
-    return btn
-
-
+# ===================== 胶囊（Pillow 渲染 + Canvas 文字） =====================
 def _darker(hex_color: str, factor: float = 0.9) -> str:
     try:
         h = hex_color.lstrip("#")
@@ -257,16 +208,184 @@ def _darker(hex_color: str, factor: float = 0.9) -> str:
         return hex_color
 
 
+class Pill:
+    """胶囊按钮：Pillow 画抗锯齿胶囊背景图，Canvas 叠命名字体文字。
+    - 宽高自适应文字（含多行：英文+中文两行 chip）
+    - hover 自动换深色背景；flash() 做点击反馈
+    - 字号缩放后 Pill.refresh_all() 全部重绘
+    刻意只用 create_image + create_text，不 create_window 装 widget（避开老 Canvas 自绘坑）。"""
+
+    _IMG: dict = {}   # (w, h, color) -> PhotoImage 缓存
+    _ALL: list = []   # 存活实例注册表（refresh_all 用）
+
+    def __init__(self, parent, text, bg, fg, font, on_click=None,
+                 padx=14, pady=6, hover_bg=None):
+        self.parent = parent
+        self.text = text
+        self.bg = bg
+        self.fg = fg
+        self.font = font
+        self.on_click = on_click
+        self.padx = padx
+        self.pady = pady
+        self.hover_bg = hover_bg or _darker(bg, 0.88)
+        self._flashing = False
+        try:
+            pbg = parent.cget("bg")
+        except Exception:
+            pbg = C_PAGE
+        self.widget = tk.Canvas(parent, highlightthickness=0, bd=0,
+                                bg=pbg, cursor="hand2")
+        self._rebuild()
+        Pill._ALL.append(self)
+        self.widget.bind("<Button-1>", lambda e: self._fire())
+        self.widget.bind("<Enter>", lambda e: self._paint(self.hover_img))
+        self.widget.bind("<Leave>", lambda e: self._paint(self.img))
+
+    # ---------- 内部 ----------
+    def _rebuild(self):
+        lines = self.text.split("\n")
+        tw = max(self.font.measure(l) for l in lines)
+        th = self.font.metrics("linespace") * len(lines)
+        self.w = int(tw + self.padx * 2)
+        self.h = int(th + self.pady * 2)
+        self.img = self._get_img(self.w, self.h, self.bg)
+        self.hover_img = self._get_img(self.w, self.h, self.hover_bg)
+        cv = self.widget
+        cv.configure(width=self.w, height=self.h)
+        cv.delete("all")
+        cv.create_image(0, 0, image=self.img, anchor="nw")
+        cv.create_text(self.w // 2, self.h // 2, text=self.text,
+                       fill=self.fg, font=self.font, justify="center")
+
+    @classmethod
+    def _get_img(cls, w, h, color):
+        key = (w, h, color)
+        if key in cls._IMG:
+            return cls._IMG[key]
+        S = 4  # 4x 超采样 → LANCZOS 缩小，抗锯齿圆角
+        img = Image.new("RGBA", (w * S, h * S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([0, 0, w * S - 1, h * S - 1],
+                            radius=(h * S) // 2, fill=color)
+        img = img.resize((w, h), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        ph = tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+        cls._IMG[key] = ph
+        return ph
+
+    def _paint(self, img):
+        if self._flashing:
+            return
+        try:
+            cv = self.widget
+            cv.delete("all")
+            cv.create_image(0, 0, image=img, anchor="nw")
+            cv.create_text(self.w // 2, self.h // 2, text=self.text,
+                           fill=self.fg, font=self.font, justify="center")
+        except Exception:
+            pass
+
+    def _fire(self):
+        if self.on_click:
+            try:
+                self.on_click()
+            except Exception:
+                pass
+
+    # ---------- 对外 ----------
+    def flash(self, text, bg, fg, ms=900):
+        """点击反馈：临时换成 text/bg/fg，ms 后自动恢复。"""
+        old = (self.text, self.bg, self.fg)
+        self._flashing = True
+        self.text, self.bg, self.fg = text, bg, fg
+        try:
+            self._rebuild()
+        except Exception:
+            pass
+
+        def _restore():
+            self.text, self.bg, self.fg = old
+            self._flashing = False
+            try:
+                self._rebuild()
+            except Exception:
+                pass
+
+        try:
+            self.widget.after(ms, _restore)
+        except Exception:
+            _restore()
+
+    def refresh(self):
+        try:
+            self._rebuild()
+        except Exception:
+            pass
+
+    @classmethod
+    def refresh_all(cls):
+        alive = []
+        for p in cls._ALL:
+            try:
+                if p.widget.winfo_exists():
+                    alive.append(p)
+            except Exception:
+                pass
+        cls._ALL[:] = alive
+        for p in alive:
+            p.refresh()
+
+
+# ===================== 胶囊按钮工厂 =====================
+def _primary_button(parent, text, command, width=None):
+    """主蓝胶囊按钮（width 参数保留兼容旧调用点，实际自适应宽度）"""
+    return Pill(parent, text, C_BRAND, "#ffffff", _FONTS.f["btn"],
+                on_click=command, padx=22, pady=7)
+
+
+def _ghost_button(parent, text, command, width=None):
+    """白底蓝字胶囊按钮"""
+    return Pill(parent, text, "#ffffff", C_BRAND, _FONTS.f["ui"],
+                on_click=command, padx=18, pady=6)
+
+
+def _inline_link(parent, text, command, color=C_BRAND):
+    """蓝色文字链接（原生 Label）"""
+    lbl = tk.Label(
+        parent, text=text, bg=C_CARD, fg=color,
+        font=_FONTS.f["ui"], cursor="hand2",
+    )
+
+    def _go(_):
+        command()
+
+    lbl.bind("<Button-1>", _go)
+    return lbl
+
+
+# ===================== Chip（关键词胶囊） =====================
+def _chip(parent, text, bg, fg, on_click=None, copy_text=None):
+    """关键词胶囊：显示 text（可多行），点击回调 on_click(copy_text, text)。"""
+    _copy = copy_text if copy_text is not None else text
+    return Pill(parent, text, bg, fg, _FONTS.f["chip"],
+                on_click=(lambda: on_click(_copy, text)) if on_click else None,
+                padx=12, pady=5)
+
+
 # ===================== App =====================
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
+        _init_fonts()  # 命名字体就绪（读 config 的 font_scale），后续所有控件引用共享 Font 对象
         self.translator = Translator(source="auto", target="zh-CN")
         self.llm_client = None
         self._init_llm()
 
         self._job_q: queue.Queue = queue.Queue()
         self._busy = False
+        self._pending_translate = False  # busy 期间有新输入：idle 后自动补翻
         self._auto_timer = None
         self._auto_last = ""
         self._realtime = tk.BooleanVar(value=True)
@@ -275,6 +394,8 @@ class App:
         self._watchdog_started = False
         self._hang_reported = False
         self._all_keywords: list[str] = []
+        self._tier_pills: dict = {}   # tier -> [Pill]（当前已布局的胶囊）
+        self._tier_chips: dict = {}   # tier -> [(display, fg, kw)] 胶囊规格（reflow 两遍法用）
         self._status_clear_after = None
 
         self._build_window()
@@ -290,8 +411,8 @@ class App:
     def _build_window(self):
         self.root.title(f"亚马逊翻译 · {APP_VERSION}")
         self.root.configure(bg=C_PAGE)
-        self.root.geometry("1180x720")
-        self.root.minsize(1000, 600)
+        self.root.geometry("1080x640")
+        self.root.minsize(920, 540)
 
         try:
             import ctypes
@@ -321,6 +442,10 @@ class App:
 
     def _on_close(self):
         try:
+            self._progress.stop()  # 先停自绘进度条的 after 动画链，再销毁窗口
+        except Exception:
+            pass
+        try:
             self._watchdog_stop.set()
         except Exception:
             pass
@@ -331,13 +456,26 @@ class App:
 
     # -------------------- 整体布局 --------------------
     def _build(self):
-        # 用 grid 划四段：header(0) / URL 行(1) / 双栏(2, 矮) / 关键词区(3) / 操作栏(4)
-        # 但为简化做成 pack 流式
+        # 布局：顶栏(精简) / 主体左右分栏[左=原文+译文(固定窄宽) | 右=关键词三档(弹性宽)] / 底部无按钮
         self._build_header()
-        self._build_url_row()
-        self._build_body()
-        self._build_keyword_section()
-        self._build_footer()
+
+        main = tk.Frame(self.root, bg=C_PAGE)
+        main.pack(fill="both", expand=True, padx=18, pady=(10, 4))
+
+        # 左列：原文 + 译文（上下叠，固定窄宽——按用户红框宽度）
+        left = tk.Frame(main, bg=C_PAGE, width=330)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+
+        # 右列：产品关键词三档（吃剩余宽度，越宽一行能放的胶囊越多）
+        right = tk.Frame(main, bg=C_PAGE)
+        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+
+        self._build_body(left)
+        self._build_keyword_section(right)
+
+    def _build_footer(self):
+        pass  # 底部按钮已移除：译文点击即复制；清空=全选删除
 
     # -------------------- Header --------------------
     def _build_header(self):
@@ -349,24 +487,17 @@ class App:
         tk.Label(
             header, text="亚马逊翻译",
             bg=C_CARD, fg=C_TEXT,
-            font=(_FONT_UI, 15, "bold"),
+            font=_FONTS.f["head"],
         ).pack(side="left", padx=(18, 0), pady=10)
 
         # 右侧（最右先 pack，其余向左排）
         right = tk.Frame(header, bg=C_CARD)
         right.pack(side="right", padx=18, pady=8)
 
-        # 词数挪到这里（替代原翻译按钮位置）
-        self.word_count_lbl = tk.Label(
-            right, text="0 词", bg=C_CARD, fg=C_SUB, font=FONT_SUB,
-            width=8, anchor="e",
-        )
-        self.word_count_lbl.pack(side="right", padx=(12, 0))
-
-        # 状态条
+        # 状态条（不限宽，长提示完整显示；2.5s 自动清空）
         self._status_lbl = tk.Label(
-            right, text="", bg=C_CARD, fg=C_SUCCESS, font=FONT_SUB,
-            width=18, anchor="e",
+            right, text="", bg=C_CARD, fg=C_SUCCESS, font=_FONTS.f["sub"],
+            anchor="e",
         )
         self._status_lbl.pack(side="right", padx=(0, 12))
 
@@ -378,16 +509,22 @@ class App:
 
         # API 状态（点击可改 key）
         self._api_lbl = tk.Label(
-            right, text="", bg=C_CARD, fg=C_SUB, font=FONT_SUB, cursor="hand2",
+            right, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"], cursor="hand2",
         )
         self._api_lbl.pack(side="right", padx=(0, 12))
-        self._api_lbl.bind("<Button-1>", lambda e: self._open_settings())
+        self._api_lbl.bind("<Button-1>", lambda e: self._test_connection())
+
+        # 设置入口（显式胶囊按钮：API Key / 字体大小都在里面）
+        self._btn_settings = Pill(right, "⚙ 设置", "#e9eef6", C_BRAND,
+                                  _FONTS.f["sub"], on_click=self._open_settings,
+                                  padx=14, pady=4)
+        self._btn_settings.widget.pack(side="right", padx=(0, 6))
 
         # 实时翻译开关
         tk.Checkbutton(
             right, text="实时翻译", variable=self._realtime,
             bg=C_CARD, fg=C_TEXT, activebackground=C_CARD,
-            selectcolor=C_CARD, font=FONT_SUB, relief="flat", bd=0, highlightthickness=0,
+            selectcolor=C_CARD, font=_FONTS.f["sub"], relief="flat", bd=0, highlightthickness=0,
         ).pack(side="right", padx=(0, 12))
 
         # 细灰线分隔
@@ -395,82 +532,36 @@ class App:
 
         self._refresh_api_status()
 
-    # -------------------- URL 输入行 --------------------
-    def _build_url_row(self):
-        row = tk.Frame(self.root, bg=C_PAGE)
-        row.pack(fill="x", padx=18, pady=(8, 0))
-
-        tk.Label(
-            row, text="链接 / ASIN", bg=C_PAGE, fg=C_SUB,
-            font=(_FONT_UI, 14),
-        ).pack(side="left", padx=(0, 8))
-
-        self._url_var = tk.StringVar()
-        self._url_entry = tk.Entry(
-            row, textvariable=self._url_var,
-            font=(_FONT_MONO, 17), relief="flat", bd=0,
-            highlightthickness=1, highlightbackground=C_BORDER,
-            bg="#ffffff", fg=C_TEXT,
-        )
-        self._url_entry.pack(side="left", fill="x", expand=True, ipady=5)
-        self._url_entry.insert(0, "粘贴亚马逊商品链接或 ASIN，回车自动取标题")
-        self._url_entry.configure(fg=C_PLACE)
-        self._url_entry._placeholder_on = True
-        self._url_entry._placeholder_text = "粘贴亚马逊商品链接或 ASIN，回车自动取标题"
-        self._url_entry.bind("<FocusIn>", self._on_url_focus_in)
-        self._url_entry.bind("<FocusOut>", self._on_url_focus_out)
-        self._url_entry.bind("<Return>", lambda e: self._fetch_from_url())
-
-        # 取标题按钮
-        _primary_button(row, "取标题并翻译", self._fetch_from_url, width=10).pack(side="left", padx=(8, 0))
-
-    def _on_url_focus_in(self, _e=None):
-        e = self._url_entry
-        if getattr(e, "_placeholder_on", False):
-            e.delete(0, "end")
-            e._placeholder_on = False
-            e.configure(fg=C_TEXT)
-
-    def _on_url_focus_out(self, _e=None):
-        e = self._url_entry
-        if not e.get().strip():
-            e._placeholder_on = True
-            e.insert(0, e._placeholder_text)
-            e.configure(fg=C_PLACE)
-
-    def _fetch_from_url(self):
-        url = self._url_var.get().strip()
-        # 占位符文本过滤
-        if not url or url == self._url_entry._placeholder_text:
-            self._flash_status("请先粘贴链接或 ASIN", color=C_BRAND_PR)
-            return
-        if self._busy:
-            self._flash_status("上一个任务进行中…", color=C_BRAND_PR)
-            return
-        self._auto_last = url
-        self._submit_job("fetch", url)
-        # 清空输入位（保留占位符）
-        self._url_var.set("")
-        self._on_url_focus_out()
-
     # -------------------- Body --------------------
-    def _build_body(self):
-        body = tk.Frame(self.root, bg=C_PAGE)
-        body.pack(fill="x", padx=18, pady=(10, 8))
-
-        # 左：原文（无占位符提示；点击空白框时直接从剪贴板粘贴填入）
-        self.input_text = self._make_text_box(body, label="原文", height=120)
+    # 注：独立 URL 输入行已移除——直接把亚马逊链接 / ASIN 粘到原文框，
+    # _auto_translate_now / do_translate_now 会自动识别并抓标题。
+    def _build_body(self, parent):
+        # 左列：原文（上）+ 译文（下），卡高贴合内容行数（内部无大片空白）
+        self.input_text = self._make_text_box(
+            parent, label="原文", text_lines=6, side="top",
+            placeholder="粘贴英文标题，或直接粘贴亚马逊链接 / ASIN 自动取标题",
+        )
         self.input_text.bind("<Button-1>", self._on_input_click_paste, add="+")
 
-        # 右：译文（点击直接复制到剪贴板）
-        self.output_text = self._make_text_box(body, label="译文", height=120, readonly=True)
+        self.output_text = self._make_text_box(
+            parent, label="译文", text_lines=5, readonly=True, side="top",
+            on_top=self._make_word_count,
+        )
         self.output_text.bind("<Button-1>", self._on_output_click_copy, add="+")
 
-    def _make_text_box(self, parent, label, placeholder=None, readonly=False, height=130):
-        """圆角白卡 + 左上小灰 label + Text。height 限定卡片高度（不让双栏占太多面积）。"""
+    def _make_word_count(self, top):
+        """译文卡头部右侧的词数。"""
+        self.word_count_lbl = tk.Label(
+            top, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+        )
+        self.word_count_lbl.pack(side="right")
+
+    def _make_text_box(self, parent, label, placeholder=None, readonly=False,
+                       text_lines=6, side="left", on_top=None):
+        """白卡 + 左上小灰 label + Text。卡拉伸填满列高（宽度由左列固定）；
+        side 控制排布方向；on_top(top_frame) 在头部行右侧挂额外控件。"""
         wrap = tk.Frame(parent, bg=C_PAGE)
-        wrap.pack(side="left", fill="both", expand=True, padx=4)
-        wrap.configure(height=height)
+        wrap.pack(side=side, fill="both", expand=True, padx=4, pady=(0, 8))
         wrap.pack_propagate(False)
 
         card = _card(wrap, bg=C_CARD, bd=1, padx=0, pady=0)
@@ -478,18 +569,23 @@ class App:
 
         top = tk.Frame(card, bg=C_CARD)
         top.pack(fill="x", padx=14, pady=(8, 0))
-        tk.Label(top, text=label, bg=C_CARD, fg=C_SUB, font=(_FONT_UI, 15, "bold")).pack(side="left")
+        tk.Label(top, text=label, bg=C_CARD, fg=C_SUB, font=_FONTS.f["head"]).pack(side="left")
+        if on_top:
+            try:
+                on_top(top)
+            except Exception:
+                pass
 
         box = tk.Frame(card, bg=C_CARD)
         box.pack(fill="both", expand=True, padx=10, pady=(4, 10))
 
         text = tk.Text(
             box,
-            font=FONT_MONO, bg=C_CARD, fg=C_TEXT,
+            font=_FONTS.f["mono"], bg=C_CARD, fg=C_TEXT,
             wrap="word", relief="flat", borderwidth=0,
             highlightthickness=0, padx=6, pady=6,
             insertbackground=C_BRAND, undo=True,
-            spacing1=2, spacing3=4, height=4,
+            spacing1=2, spacing3=4, height=text_lines,
         )
         text.pack(side="left", fill="both", expand=True)
 
@@ -512,56 +608,55 @@ class App:
         return text
 
     # -------------------- 关键词区 --------------------
-    def _build_keyword_section(self):
-        kw_root = tk.Frame(self.root, bg=C_PAGE)
-        kw_root.pack(fill="x", padx=18, pady=(4, 6))
+    def _build_keyword_section(self, parent):
+        kw_root = tk.Frame(parent, bg=C_PAGE)
+        kw_root.pack(fill="x", padx=0, pady=(2, 4))
 
         head = tk.Frame(kw_root, bg=C_PAGE)
         head.pack(fill="x", pady=(2, 4))
         tk.Label(head, text="产品关键词", bg=C_PAGE, fg=C_TEXT,
-                 font=(_FONT_UI, 17, "bold")).pack(side="left")
-        self.kw_count_lbl = tk.Label(head, text="", bg=C_PAGE, fg=C_SUB, font=FONT_SUB)
+                 font=_FONTS.f["head"]).pack(side="left")
+        self.kw_count_lbl = tk.Label(head, text="", bg=C_PAGE, fg=C_SUB, font=_FONTS.f["sub"])
         self.kw_count_lbl.pack(side="left", padx=(10, 0))
         self._copy_all_lbl = tk.Label(
             head, text="复制全部", bg=C_PAGE, fg=C_BRAND,
-            font=(_FONT_UI, 15), cursor="hand2",
+            font=_FONTS.f["sub"], cursor="hand2",
         )
         self._copy_all_lbl.pack(side="right")
         self._copy_all_lbl.bind("<Button-1>", lambda e: self._copy_all_keywords())
         self._copy_all_lbl.bind("<Enter>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND_PR))
         self._copy_all_lbl.bind("<Leave>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND))
 
-        # 三档：每档 chip 用一个边框 Frame 圈起来作为"关键词组"
+        # 三档：紧凑卡片（右列 470px 内），chips 由 _reflow_tier 流式换行
         self.kw_chips = {}
         for tier, label, sub, bg, fg, acc in (
             ("precise", "精准词", "直接定位这个品",  C_TP_BG, C_TP_FG, "#1f6f3a"),
             ("main",    "主宽词", "同类品一片",       C_TM_BG, C_TM_FG, "#205494"),
             ("related", "相关词", "标题中其余搜索词", C_TR_BG, C_TR_FG, "#a95518"),
         ):
-            # 外层卡片（保留细边 + tier 背景）
             tier_card = tk.Frame(
                 kw_root, bg=bg,
                 highlightthickness=1, highlightbackground=C_BORDER,
-                padx=10, pady=8,
+                padx=8, pady=6,
             )
-            tier_card.pack(fill="x", pady=3)
+            tier_card.pack(fill="both", expand=True, pady=2)
 
-            # 档内标题行
+            # 档内标题行：胶囊标签（acc 深底白字）+ 灰字说明
             head_row = tk.Frame(tier_card, bg=bg)
             head_row.pack(fill="x")
-            tk.Frame(head_row, bg=acc, width=3, height=12).pack(side="left", padx=(0, 6))
-            tk.Label(head_row, text=label, bg=bg, fg=fg,
-                     font=(_FONT_UI, 15, "bold")).pack(side="left")
-            tk.Label(head_row, text="  · " + sub, bg=bg, fg=C_SUB,
-                     font=FONT_SUB).pack(side="left")
+            Pill(head_row, label, acc, "#ffffff", _FONTS.f["sub"],
+                 padx=12, pady=2).widget.pack(side="left", padx=(0, 8))
+            tk.Label(head_row, text="· " + sub, bg=bg, fg=C_SUB,
+                     font=_FONTS.f["sub"]).pack(side="left")
 
-            # chip group 容器（用 acc 色边框把所有 chip 圈成一组"关键词组合"）
+            # chip group 容器（acc 色细边框圈住关键词组）
             group_box = tk.Frame(
                 tier_card, bg=bg,
                 highlightthickness=1, highlightbackground=acc,
-                padx=8, pady=6,
+                padx=6, pady=4,
             )
-            group_box.pack(fill="x", pady=(6, 0))
+            group_box.pack(fill="both", expand=True, pady=(5, 0))
+            group_box.bind("<Configure>", lambda e: self._schedule_reflow())
             self.kw_chips[tier] = group_box
 
     # -------------------- Footer --------------------
@@ -573,9 +668,9 @@ class App:
         left.pack(side="left")
 
         self._btn_copy   = _ghost_button(left, "复制译文", self.copy_output, width=8)
-        self._btn_copy.pack(side="left", padx=(0, 8))
+        self._btn_copy.widget.pack(side="left", padx=(0, 8))
         self._btn_clear  = _ghost_button(left, "清空",     self.clear_all, width=6)
-        self._btn_clear.pack(side="left", padx=(0, 8))
+        self._btn_clear.widget.pack(side="left", padx=(0, 8))
 
     # -------------------- LLM --------------------
     def _init_llm(self):
@@ -593,11 +688,29 @@ class App:
         else:
             self._api_lbl.configure(text="● 未配置 API（离线模式）", fg=C_SUB)
 
+    def _test_connection(self):
+        """点击'大模型已连接'：测试连接（不打开设置），完成后显示连接的 AI 型号。
+        结果走 _job_q 队列（worker 线程禁止直接操作 UI / after）。"""
+        if not self.llm_client:
+            self._api_lbl.configure(text="● 未配置 API（离线模式）", fg=C_SUB)
+            return
+        self._api_lbl.configure(text="● 测试连接中…", fg=C_BRAND_PR)
+        client = self.llm_client
+
+        def worker():
+            try:
+                ok = client.ping()
+            except Exception:
+                ok = False
+            self._job_q.put(("ping_done", (ok, client.model)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _open_settings(self):
         dlg = tk.Toplevel(self.root)
-        dlg.title("API Key 设置")
+        dlg.title("设置")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("560x320")
+        dlg.geometry("520x150")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
@@ -607,47 +720,62 @@ class App:
         card = _card(dlg, bd=1, padx=20, pady=20)
         card.pack(fill="both", expand=True, padx=14, pady=14)
 
-        tk.Label(card, text="接入智谱大模型 GLM-4-Flash（永久免费）",
-                 bg=C_CARD, fg=C_TEXT, font=(_FONT_UI, 20, "bold")).pack(anchor="w")
-        tk.Label(card,
-                 text=("在 bigmodel.cn 实名 → 控制台「API Keys」→ 创建并复制 → 粘贴到下方。\n"
-                       "接入后关键词按「精准 / 主宽 / 相关」三档识别，未填写则用离线兜底。"),
-                 bg=C_CARD, fg=C_SUB, justify="left", font=FONT_SUB).pack(anchor="w", pady=(6, 12))
+        # ---- 字体大小（唯一设置项；胶囊按钮组，选中态高亮，即时生效） ----
+        fs_row = tk.Frame(card, bg=C_CARD)
+        fs_row.pack(fill="x")
+        tk.Label(fs_row, text="字体大小", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(side="left", padx=(0, 12))
+        self._scale_var = tk.StringVar(value={
+            0.7: "极小", 0.85: "小", 1.0: "标准", 1.15: "大", 1.3: "特大",
+        }.get(_FONTS.scale, "标准"))
+        self._scale_pills = {}
+        self._scale_row = fs_row
+        self._build_scale_pills()
 
-        row = tk.Frame(card, bg=C_CARD)
-        row.pack(fill="x")
-        self._key_var = tk.StringVar(value=app_config.get_api_key())
-        entry = tk.Entry(row, textvariable=self._key_var, show="*",
-                         font=(_FONT_MONO, 17), relief="flat", bd=0,
-                         highlightthickness=1, highlightbackground=C_BORDER,
-                         bg="#ffffff", fg=C_TEXT)
-        entry.pack(side="left", fill="x", expand=True, ipady=6)
-        self._show_key = tk.BooleanVar(value=False)
-        tk.Checkbutton(row, text="显示", variable=self._show_key,
-                       command=lambda: entry.configure(show="" if self._show_key.get() else "*"),
-                       bg=C_CARD, fg=C_SUB, activebackground=C_CARD,
-                       selectcolor=C_CARD, font=FONT_SUB, relief="flat", bd=0,
-                       highlightthickness=0).pack(side="left", padx=(8, 0))
+    def _build_scale_pills(self):
+        """渲染字号胶囊组：选中的蓝底白字，未选中白底灰字。"""
+        for w in self._scale_row.winfo_children()[1:]:  # 跳过"字体大小"label
+            try: w.destroy()
+            except Exception: pass
+        self._scale_pills = {}
+        for label, s in (("极小", 0.7), ("小", 0.85), ("标准", 1.0), ("大", 1.15), ("特大", 1.3)):
+            selected = (self._scale_var.get() == label)
+            pill = Pill(
+                self._scale_row, label,
+                bg=C_BRAND if selected else "#ffffff",
+                fg="#ffffff" if selected else C_SUB,
+                font=_FONTS.f["sub"],
+                on_click=lambda l=label, sc=s: self._select_scale(l, sc),
+                padx=16, pady=4,
+            )
+            pill.widget.pack(side="left", padx=(0, 8))
+            self._scale_pills[label] = pill
 
-        btns = tk.Frame(card, bg=C_CARD)
-        btns.pack(fill="x", pady=(16, 0))
+    def _select_scale(self, label, scale):
+        self._scale_var.set(label)
+        self._apply_font_scale(scale)
+        # 重绘选中态
+        for l, p in self._scale_pills.items():
+            sel = (l == label)
+            p.bg = C_BRAND if sel else "#ffffff"
+            p.fg = "#ffffff" if sel else C_SUB
+            p.hover_bg = _darker(p.bg, 0.88)
+            p.refresh()
 
-        link1 = tk.Label(btns, text="清除 Key", bg=C_CARD, fg=C_BRAND,
-                         font=(_FONT_UI, 15), cursor="hand2")
-        link1.pack(side="left")
-        link1.bind("<Button-1>", lambda e: self._save_key("", dlg))
-
-        _ghost_button(btns, "取消", dlg.destroy, width=6).pack(side="right", padx=(8, 0))
-        _primary_button(btns, "保存",
-                        command=lambda: self._save_key(self._key_var.get(), dlg),
-                        width=6).pack(side="right")
-
-    def _save_key(self, key, dlg):
-        app_config.set_api_key(key)
-        self._init_llm()
-        self._refresh_api_status()
-        try: dlg.destroy()
-        except Exception: pass
+    def _apply_font_scale(self, scale: float):
+        """设置框里选字号：存 config + 命名字体即时刷新 + 胶囊全部重绘。"""
+        scale = max(0.5, min(2.0, float(scale)))
+        try:
+            cfg = app_config.load_config()
+            cfg["font_scale"] = scale
+            app_config.save_config(cfg)
+        except Exception:
+            pass
+        _FONTS.set_scale(scale)
+        Pill.refresh_all()
+        # 字号变了胶囊宽度也变：关键词区重新流式换行
+        self._reflow_all()
+        self._flash_status(f"字体已切换（{scale:.0%}）")
 
     # -------------------- 输入 / 触发 --------------------
     def _on_input_focus_in(self, _e=None):
@@ -658,27 +786,40 @@ class App:
             txt.configure(fg=C_TEXT)
 
     def _on_input_focus_out(self, _e=None):
-        # 已移除占位符提示文本，失焦时不做恢复
-        pass
+        # 空框失焦时恢复占位符提示
+        txt = self.input_text
+        if getattr(txt, "_placeholder", None) and not txt.get("1.0", "end").strip():
+            txt._placeholder_on = True
+            txt.insert("1.0", txt._placeholder)
+            txt.configure(fg=C_PLACE)
 
     def _on_input_click_paste(self, _e=None):
-        """点击原文框：若为空，从剪贴板读取填入并触发翻译；非空则不打扰（保留默认设光标行为）。"""
-        txt = self.input_text
-        is_empty = getattr(txt, "_placeholder_on", False) or not txt.get("1.0", "end").strip()
-        if not is_empty:
-            return
+        """点击原文框：剪贴板内容直接覆盖（无论框里有没有内容），并立即翻译提取。"""
         try:
             content = self.root.clipboard_get()
         except Exception:
             return
         if not content or not content.strip():
             return
+        txt = self.input_text
         txt.delete("1.0", "end")
         if getattr(txt, "_placeholder_on", False):
             txt._placeholder_on = False
             txt.configure(fg=C_TEXT)
         txt.insert("1.0", content)
-        self._schedule_auto_translate()
+        # 直接翻译提取（不做 600ms 防抖等待）；busy 时记待办，idle 后自动补翻
+        self._auto_last = content
+        s = content.strip()
+        if extract_asin(s) and (s.startswith(("http://", "https://", "www.")) or re.fullmatch(r"[A-Z0-9]{10}", s)):
+            if self._busy:
+                self._pending_translate = True
+                self._auto_last = ""
+            self._submit_job("fetch", s)
+        else:
+            if self._busy:
+                self._pending_translate = True
+                self._auto_last = ""
+            self._submit_job("translate", content)
 
     def _on_output_click_copy(self, _e=None):
         """点击译文框：复制译文到剪贴板（保留默认设光标行为，add="+"）。"""
@@ -697,6 +838,8 @@ class App:
 
     def _schedule_auto_translate(self, delay_ms: int = 600):
         if self._busy:
+            # 翻译进行中又输入了新内容：记下待办，idle 后自动补翻（不丢输入）
+            self._pending_translate = True
             return
         if self._auto_timer:
             try:
@@ -780,6 +923,8 @@ class App:
                 child.destroy()
         self.kw_count_lbl.configure(text="")
         self._all_keywords = []
+        self._tier_chips = {}
+        self._tier_pills = {}
 
     def _render_keywords(self, kws_by_tier: dict, engine: str = "", kw_zh: dict | None = None):
         self._clear_keywords()
@@ -807,35 +952,111 @@ class App:
             "precise": C_TP_FG, "main": C_TM_FG, "related": C_TR_FG,
         }
         for tier, kws in kws_by_tier.items():
-            bg = tier_bg[tier]
             fg = tier_fg[tier]
+            # 只收集规格（display/fg/原文），胶囊由 _reflow_tier 两遍法重建到行容器
+            specs = []
             for kw in kws:
-                self._make_chip(tier, kw, bg, fg, zh=kw_zh.get(kw, ""))
-                self._all_keywords.append(kw)
-
-    def _make_chip(self, tier, kw, bg, fg, zh: str = ""):
-        def on_click(btn, copy_text, display_text):
-            self._on_chip_click(btn, copy_text, display_text, bg, fg)
-
-        # 显示「英文 + 中文翻译」两行；点击只复制英文
-        display = f"{kw}\n{zh}" if zh else kw
-        c = _chip(self.kw_chips[tier], display, bg, fg, on_click=on_click, copy_text=kw)
-        c.pack(side="left", padx=4, pady=2)
-
-    def _on_chip_click(self, btn, kw, display, original_bg, original_fg):
-        self._copy_to_clipboard(kw)
+                z = kw_zh.get(kw, "")
+                display = f"{kw}\n{z}" if z else kw
+                specs.append((display, fg, kw))
+            self._tier_chips[tier] = specs
+            self._all_keywords.extend(kws)
+        # 渲染后延迟再排两次（容器宽度就绪后校正；双保险防偶发空白）
         try:
-            btn.configure(text="✓ 已复制", bg=C_SUCCESS, fg="#ffffff")
+            self.root.after_idle(self._reflow_all)
+            self.root.after(80, self._reflow_all)
+        except Exception:
+            self._reflow_all()
+        self._diag(f"render total={total} engine={engine}")
+
+    # chip 可用行宽兜底值（右列弹性宽，实际以 group_box.winfo_width() 动态计算）
+    _CHIP_AVAIL_W = 430
+
+    def _reflow_tier(self, tier):
+        """流式换行（两遍法）：第一遍测每颗胶囊宽度，计算分行；
+        第二遍把胶囊直接创建到行容器里（master=row）。
+        不用 pack(in_=row) 重定向——实测该特性在 Windows 上 Canvas 渲染失效（空框根因）。"""
+        box = self.kw_chips[tier]
+        bg_tier = box.cget("bg")
+        specs = self._tier_chips.get(tier, [])
+        try:
+            avail = box.winfo_width() - 14  # 扣 group_box padx(6*2)+边框
+        except Exception:
+            avail = 0
+        if avail < 100:
+            avail = 500  # 布局未就绪时的兜底
+        # 清空旧内容（行容器 + 旧胶囊）
+        for w in box.winfo_children():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        if not specs:
+            self._tier_pills[tier] = []
+            return
+        # 第一遍：建到 box（不 pack）只为测宽
+        widths = []
+        for display, fg, kw in specs:
+            tmp = Pill(box, display, "#ffffff", fg, _FONTS.f["chip"], padx=12, pady=5)
+            widths.append(tmp.w)
+        for w in box.winfo_children():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        # 第二遍：分行重建，master=row（和能正常显示的标题胶囊同款路径）
+        pills = []
+        row = None
+        x = 0
+        for (display, fg, kw), w in zip(specs, widths):
+            if row is None or (x > 0 and x + w > avail):
+                row = tk.Frame(box, bg=bg_tier)
+                row.pack(side="top", anchor="w")
+                x = 0
+            pill = Pill(row, display, "#ffffff", fg, _FONTS.f["chip"], padx=12, pady=5)
+            pill.on_click = lambda p=pill, k=kw: self._on_chip_click(p, k)
+            pill.widget.pack(side="left", padx=(0, 6), pady=3)
+            pills.append(pill)
+            x += w + 6
+        self._tier_pills[tier] = pills
+        self._diag(f"reflow avail={avail} pills={len(pills)} box_w={box.winfo_width()}")
+
+    def _reflow_all(self):
+        """所有档重新流式布局（窗口缩放 / 字号变化 / 渲染后调用）。"""
+        try:
+            n = 0
+            for tier in list(self._tier_chips.keys()):
+                self._reflow_tier(tier)
+                n += len(self._tier_pills.get(tier, []))
+            self._diag(f"reflow_all ok pills={n}")
+        except Exception as e:
+            self._diag(f"reflow_all ERROR: {type(e).__name__}: {e}")
+
+    def _diag(self, msg):
+        """渲染链路诊断日志：写 config_dir/render_diag.log（排查用户环境关键词空白）。"""
+        try:
+            from .config import config_dir
+            with open(os.path.join(str(config_dir()), "render_diag.log"),
+                      "a", encoding="utf-8") as f:
+                f.write(time.strftime("[%m-%d %H:%M:%S] ") + msg + "\n")
         except Exception:
             pass
 
-        def restore():
+    def _schedule_reflow(self):
+        """窗口/容器尺寸变化时的防抖重排。"""
+        if getattr(self, "_reflow_after", None):
             try:
-                btn.configure(text=display, bg=original_bg, fg=original_fg)
+                self.root.after_cancel(self._reflow_after)
             except Exception:
                 pass
+        try:
+            self._reflow_after = self.root.after(150, self._reflow_all)
+        except Exception:
+            pass
 
-        self.root.after(900, restore)
+    def _on_chip_click(self, pill, kw):
+        self._copy_to_clipboard(kw)
+        pill.flash("✓ 已复制", C_SUCCESS, "#ffffff")
         self._flash_status(f"已复制：{kw}")
 
     def _copy_all_keywords(self):
@@ -921,8 +1142,8 @@ class App:
                     kind, data = self._job_q.get_nowait()
                     try:
                         self._handle_job(kind, data)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        self._diag(f"handle_job[{kind}] ERROR: {type(e).__name__}: {e}")
             except queue.Empty:
                 pass
         finally:
@@ -937,6 +1158,17 @@ class App:
                 self._progress.pack_forget()
             except Exception:
                 pass
+            # busy 期间用户输入过新内容：现在空闲了，自动补翻
+            if self._pending_translate:
+                self._pending_translate = False
+                text = self._get_input()
+                if text:
+                    self._auto_last = text
+                    s = text.strip()
+                    if extract_asin(s) and (s.startswith(("http://", "https://", "www.")) or re.fullmatch(r"[A-Z0-9]{10}", s)):
+                        self._submit_job("fetch", s)
+                    else:
+                        self._submit_job("translate", text)
         elif kind == "done_translate":
             result, kws, kw_zh, _src, engine = data
             self._set_output(result)
@@ -951,6 +1183,14 @@ class App:
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
             self._submit_job("translate", data)
+        elif kind == "ping_done":
+            ok, model = data
+            if ok:
+                self._api_lbl.configure(text=f"● 已连接 · {model}", fg=C_SUCCESS)
+                self._flash_status(f"测试成功：当前使用 {model}")
+            else:
+                self._api_lbl.configure(text="● 连接失败", fg="#c0392b")
+                self._flash_status("连接失败，请检查网络", color="#c0392b")
         elif kind == "error":
             self._busy = False
             self._flash_status(f"出错了：{data}", color="#c0392b")

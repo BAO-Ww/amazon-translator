@@ -59,9 +59,11 @@ def save_config(cfg: dict):
 
 
 def get_api_key() -> str:
-    key = str(load_config().get("api_key", "") or "").strip()
-    if key:
-        return key
+    cfg = load_config()
+    if "api_key" in cfg:
+        # config 里显式存在该键（含空值）：空值 = 用户点了"清除 Key"，明确选择离线，
+        # 不再偷偷 fallback 到内置 key。键不存在（全新设备）才用内置 key 实现开箱即用。
+        return str(cfg.get("api_key", "") or "").strip()
     return DEFAULT_API_KEY.strip()
 
 
@@ -71,5 +73,6 @@ def set_api_key(key: str):
     if key:
         cfg["api_key"] = key
     else:
-        cfg.pop("api_key", None)
+        # 显式写空值（不 pop）：保留"用户主动清除"的语义，get_api_key 据此不再回退内置 key
+        cfg["api_key"] = ""
     save_config(cfg)

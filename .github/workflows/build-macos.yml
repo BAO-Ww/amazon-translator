@@ -28,6 +28,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Smoke test (import 全链，防打包出缺依赖/NameError 的版本)
+        run: python -c "import main, amazon_translator.ui, amazon_translator.llm, amazon_translator.translator, amazon_translator.keywords, amazon_translator.amazon_scraper, amazon_translator.config; print('smoke OK')"
+
       # 用 macOS 自带 sips + iconutil 把 PNG 生成 .icns（PyInstaller 的 --icon 在 macOS 上要 .icns 才好看）
       - name: Build .icns from icon_square.png
         run: |
@@ -67,9 +70,9 @@ jobs:
             -srcfolder "AmazonTranslator.app" \
             -ov \
             -format UDZO \
-            "../AmazonTranslator-macOS-v2.8.7.dmg"
+            "../AmazonTranslator-macOS-v2.8.8.dmg"
 
-      - name: Upload DMG to Release v2.8.7
+      - name: Upload DMG to Release v2.8.8
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v2.8.7 "AmazonTranslator-macOS-v2.8.7.dmg" --clobber
+        run: gh release upload v2.8.8 "AmazonTranslator-macOS-v2.8.8.dmg" --clobber

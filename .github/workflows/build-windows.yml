@@ -28,6 +28,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Smoke test (import 全链，防打包出缺依赖/NameError 的版本)
+        run: python -c "import main, amazon_translator.ui, amazon_translator.llm, amazon_translator.translator, amazon_translator.keywords, amazon_translator.amazon_scraper, amazon_translator.config; print('smoke OK')"
+
       - name: Build Windows .exe (onefile, windowed, with ico)
         shell: bash
         run: |
@@ -46,9 +49,9 @@ jobs:
 
       - name: Rename exe for release
         shell: bash
-        run: mv dist/AmazonTranslator.exe dist/AmazonTranslator-v2.8.7.exe
+        run: mv dist/AmazonTranslator.exe dist/AmazonTranslator-v2.8.8.exe
 
-      - name: Upload exe to Release v2.8.7
+      - name: Upload exe to Release v2.8.8
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v2.8.7 "dist/AmazonTranslator-v2.8.7.exe" --clobber
+        run: gh release upload v2.8.8 "dist/AmazonTranslator-v2.8.8.exe" --clobber

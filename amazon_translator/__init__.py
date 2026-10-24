@@ -10,4 +10,4 @@ from .keywords import extract_keywords, extract_keywords_display
 from .amazon_scraper import fetch_title, extract_asin
 
 __all__ = ["Translator", "extract_keywords", "extract_keywords_display", "fetch_title", "extract_asin"]
-__version__ = "2.8.7"
+__version__ = "2.8.8"
