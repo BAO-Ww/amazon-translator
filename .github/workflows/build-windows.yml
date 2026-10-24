@@ -1,8 +1,10 @@
 name: Build Windows
 
+# 只在打 tag（v*）时构建正式包：日常 push 代码不再消耗 Actions 额度、
+# 也不会用中间态代码覆盖 release 资产。手动触发兜底保留。
 on:
   push:
-    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -27,9 +29,42 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install pytest
+
+      - name: Resolve version (tag 优先，手动触发时取包内版本号)
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME}"
+          else
+            V="v$(python -c 'from amazon_translator import __version__; print(__version__)')"
+          fi
+          echo "VERSION=$V" >> $GITHUB_ENV
+          echo "version: $V"
+
+      - name: Unit tests (纯逻辑，不碰网络/GUI)
+        run: python -m pytest tests -q
 
       - name: Smoke test (import 全链，防打包出缺依赖/NameError 的版本)
-        run: python -c "import main, amazon_translator.ui, amazon_translator.llm, amazon_translator.translator, amazon_translator.keywords, amazon_translator.amazon_scraper, amazon_translator.config; print('smoke OK')"
+        run: python -c "import main, amazon_translator.ui, amazon_translator.llm, amazon_translator.translator, amazon_translator.keywords, amazon_translator.amazon_scraper, amazon_translator.config, amazon_translator.updater, amazon_translator.applog; print('smoke OK')"
+
+      # 源码里 DEFAULT_API_KEY 为空占位：构建时从 secrets 注入（源码/仓库里永远看不到 key）
+      - name: Inject API key from secrets
+        shell: bash
+        env:
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          python - <<'EOF'
+          import os, re
+          key = os.environ.get("LLM_API_KEY", "").strip()
+          p = "amazon_translator/config.py"
+          src = open(p, encoding="utf-8").read()
+          src, n = re.subn(r'DEFAULT_API_KEY = "[^"]*"',
+                           'DEFAULT_API_KEY = "%s"' % key, src, count=1)
+          assert n == 1, "config.py 里没找到 DEFAULT_API_KEY 占位行"
+          open(p, "w", encoding="utf-8", newline="\n").write(src)
+          print("API key injected:", bool(key))
+          EOF
 
       - name: Build Windows .exe (onefile, windowed, with ico)
         shell: bash
@@ -49,9 +84,14 @@ jobs:
 
       - name: Rename exe for release
         shell: bash
-        run: mv dist/AmazonTranslator.exe dist/AmazonTranslator-v2.8.8.exe
+        run: mv "dist/AmazonTranslator.exe" "dist/AmazonTranslator-${VERSION}.exe"
 
-      - name: Upload exe to Release v2.8.8
+      - name: Create release if missing
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v2.8.8 "dist/AmazonTranslator-v2.8.8.exe" --clobber
+        run: gh release create "$VERSION" --title "$VERSION" --generate-notes --verify-tag || echo "release already exists"
+
+      - name: Upload exe to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$VERSION" "dist/AmazonTranslator-${VERSION}.exe" --clobber

@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""纯逻辑单元测试：不碰网络、不启 GUI（CI 必须能离线跑）。
+
+覆盖：
+- LLM 输出 JSON 解析（整体 / 代码块 / 混杂文本三种形态）
+- 版本比较（三元组数字，防 "2.10" < "2.9" 字符串坑）
+- ASIN 提取（/dp/ /gp/product/ ?asin= 裸 ASIN）
+- 离线关键词提取（全部来自标题原文、三档结构完整）
+- config key 语义（空值=离线，键不存在=内置 key）
+"""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from amazon_translator.llm import LLMClient, LLMError
+from amazon_translator.updater import is_newer
+from amazon_translator.amazon_scraper import extract_asin
+from amazon_translator.keywords import extract_keywords_tiered
+
+
+# ---------------- LLM JSON 解析 ----------------
+
+def test_extract_json_plain():
+    out = LLMClient._extract_json('{"translation": "译", "precise": ["A B"]}')
+    assert out["translation"] == "译"
+    assert out["precise"] == ["A B"]
+
+
+def test_extract_json_fenced():
+    src = '```json\n{"translation": "译", "main": ["X"]}\n```'
+    out = LLMClient._extract_json(src)
+    assert out["main"] == ["X"]
+
+
+def test_extract_json_with_surrounding_text():
+    src = '好的，结果是：{"translation": "译", "related": ["Y"]} 以上。'
+    out = LLMClient._extract_json(src)
+    assert out["related"] == ["Y"]
+
+
+def test_extract_json_garbage_raises():
+    try:
+        LLMClient._extract_json("完全不是 JSON 的输出")
+        assert False, "应抛 LLMError"
+    except LLMError:
+        pass
+
+
+def test_parse_dedup_and_kwzh():
+    """_parse：跨档去重 + kw_zh 只保留留下的关键词。"""
+    c = LLMClient.__new__(LLMClient)  # 不走 __init__（避免要求 api_key）
+    content = ('{"translation": "译文", "product_type": "配件", '
+               '"precise": ["Tilt Bar End Caps", "Tilt Bar End Caps"], '
+               '"main": ["Tilt Bar End Caps", "Vinyl Repair Kit"], '
+               '"related": ["4 Pack"], '
+               '"kw_zh": {"Tilt Bar End Caps": "倾斜杆端盖", '
+               '"Vinyl Repair Kit": "乙烯基维修套件", "4 Pack": "4件装", '
+               '"Ghost Kw": "幽灵词"}}')
+    translation, kws, kw_zh = c._parse(content, "any title")
+    assert translation == "译文"
+    # 跨档去重：Tilt Bar End Caps 只出现在 precise 一次
+    assert kws["precise"].count("Tilt Bar End Caps") == 1
+    assert "Tilt Bar End Caps" not in kws["main"]
+    # 幽灵词不在结果里，kw_zh 不含它
+    assert "Ghost Kw" not in kw_zh
+    assert kw_zh["4 Pack"] == "4件装"
+
+
+# ---------------- 版本比较 ----------------
+
+def test_is_newer():
+    assert is_newer("2.8.9", "2.8.8") is True
+    assert is_newer("2.9.0", "2.8.9") is True
+    # 经典字符串坑："2.10" > "2.9" 按字符串比较是 False，按数字是 True
+    assert is_newer("2.10.0", "2.9.9") is True
+    assert is_newer("2.8.8", "2.8.8") is False
+    assert is_newer("2.8.7", "2.8.8") is False
+    assert is_newer("垃圾", "2.8.8") is False
+
+
+# ---------------- ASIN 提取 ----------------
+
+def test_extract_asin():
+    assert extract_asin("https://www.amazon.com/dp/B08XYZ1234") == "B08XYZ1234"
+    assert extract_asin("https://www.amazon.com/gp/product/B07ABCDE1F") == "B07ABCDE1F"
+    assert extract_asin("https://www.amazon.com/product/B08JKLMN2P?th=1") == "B08JKLMN2P"
+    assert extract_asin("https://www.amazon.com/whatever?asin=B09QRSTU3V") == "B09QRSTU3V"
+    assert extract_asin("B08XYZ1234") == "B08XYZ1234"
+    assert extract_asin("") == ""
+    assert extract_asin("没有 ASIN 的普通文本") == ""
+
+
+# ---------------- 离线关键词 ----------------
+
+def test_keywords_tiered_structure():
+    title = ("Plantation Shutter Tilt Bar End Caps for Hunter Douglas, "
+             "4 Pack Vinyl Repair Kit, Fits Breezeway Slider Bar")
+    kws = extract_keywords_tiered(title)
+    assert set(kws.keys()) == {"precise", "main", "related"}
+    all_kws = [k for v in kws.values() for k in v]
+    assert len(all_kws) > 0
+    # 铁律：每条关键词都来自标题原文（忽略大小写）
+    low = title.lower()
+    for kw in all_kws:
+        assert kw.lower() in low, f"臆造关键词: {kw}"
+
+
+def test_keywords_empty_title():
+    assert extract_keywords_tiered("") == {"precise": [], "main": [], "related": []}
+
+
+# ---------------- config key 语义 ----------------
+
+def test_config_key_semantics(tmp_path, monkeypatch):
+    """空值=离线；键不存在=内置 key；设置=用设置的。用临时目录，不碰本机 config。"""
+    import json
+    from amazon_translator import config as cfg
+    monkeypatch.setattr(cfg, "config_path", lambda: tmp_path / "config.json")
+
+    # 全新设备（无 config 文件）→ 内置 key
+    assert cfg.get_api_key() == cfg.DEFAULT_API_KEY.strip()
+
+    # 设置 key → 用设置的
+    cfg.set_api_key("my-key-123")
+    assert cfg.get_api_key() == "my-key-123"
+
+    # 清除 key（显式空值）→ 离线，不回退内置
+    cfg.set_api_key("")
+    assert cfg.get_api_key() == ""

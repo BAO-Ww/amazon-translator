@@ -230,4 +230,14 @@ class Translator:
                     if attempt == 1:
                         time.sleep(0.6)  # 短暂退避
                     continue
+        _log("离线翻译三引擎全失败: " + " | ".join(errors))
         return "[翻译失败] " + " | ".join(errors)
+
+
+def _log(msg: str):
+    """失败路径写 app.log（不影响主流程）。"""
+    try:
+        from .applog import setup_logger
+        setup_logger().warning(msg)
+    except Exception:
+        pass

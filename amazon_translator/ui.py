@@ -23,6 +23,9 @@ from .keywords import extract_keywords_tiered
 from .amazon_scraper import fetch_title, extract_asin
 from .llm import LLMClient
 from . import config as app_config
+from . import __version__
+from .updater import check_latest, RELEASE_URL
+from .applog import setup_logger
 
 
 # ===================== 配色 =====================
@@ -162,7 +165,7 @@ def _init_fonts():
     return _FONTS
 
 
-APP_VERSION = "v2.8.8"
+APP_VERSION = f"v{__version__}"  # 版本号唯一出处：amazon_translator/__init__.py
 
 
 # ===================== 资源路径 =====================
@@ -378,6 +381,7 @@ def _chip(parent, text, bg, fg, on_click=None, copy_text=None):
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
+        self.log = setup_logger()
         _init_fonts()  # 命名字体就绪（读 config 的 font_scale），后续所有控件引用共享 Font 对象
         self.translator = Translator(source="auto", target="zh-CN")
         self.llm_client = None
@@ -385,6 +389,7 @@ class App:
 
         self._job_q: queue.Queue = queue.Queue()
         self._busy = False
+        self._job_seq = 0          # 任务序号：取消/新任务后旧 worker 的结果按序号丢弃
         self._pending_translate = False  # busy 期间有新输入：idle 后自动补翻
         self._auto_timer = None
         self._auto_last = ""
@@ -397,6 +402,7 @@ class App:
         self._tier_pills: dict = {}   # tier -> [Pill]（当前已布局的胶囊）
         self._tier_chips: dict = {}   # tier -> [(display, fg, kw)] 胶囊规格（reflow 两遍法用）
         self._status_clear_after = None
+        self._update_available = None  # 新版本号（有值时状态栏可点击跳转下载）
 
         self._build_window()
         self._build()
@@ -406,6 +412,8 @@ class App:
         self.root.bind("<Control-Return>", lambda e: self.do_translate_now())
         # mainloop 第一次 tick 后再启 watchdog（避免 import/测试期线程残留）
         self.root.after(50, self._start_watchdog)
+        # 启动 2.5s 后查更新（后台线程，失败静默——私有仓/无网络不打扰）
+        self.root.after(2500, self._check_update)
 
     # -------------------- 窗口 --------------------
     def _build_window(self):
@@ -413,12 +421,6 @@ class App:
         self.root.configure(bg=C_PAGE)
         self.root.geometry("1080x640")
         self.root.minsize(920, 540)
-
-        try:
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
 
         # 图标：Windows 用 .ico（iconbitmap），macOS 用 PNG（iconphoto，Dock 图标）
         if sys.platform == "darwin":
@@ -494,18 +496,22 @@ class App:
         right = tk.Frame(header, bg=C_CARD)
         right.pack(side="right", padx=18, pady=8)
 
-        # 状态条（不限宽，长提示完整显示；2.5s 自动清空）
+        # 状态条（不限宽，长提示完整显示；2.5s 自动清空；有新版本时可点击跳转下载）
         self._status_lbl = tk.Label(
             right, text="", bg=C_CARD, fg=C_SUCCESS, font=_FONTS.f["sub"],
-            anchor="e",
+            anchor="e", cursor="hand2",
         )
         self._status_lbl.pack(side="right", padx=(0, 12))
+        self._status_lbl.bind("<Button-1>", lambda e: self._open_update_page())
 
-        # 翻译进度条（默认隐藏；翻译时显示并持续转圈，让用户明确知道"在跑"）
+        # 翻译进度条（默认隐藏；翻译时显示并持续转圈，点击可取消当前翻译）
         # 自绘进度条：替代 ttk.Progressbar，避免 macOS aqua theme 下 indeterminate 模式的黑块渲染 bug
         self._progress = _ProgressBar(right, width=90, height=6)
         self._progress.pack(side="right", padx=(0, 6))
         self._progress.pack_forget()
+        for _w in (self._progress, self._progress._bar):
+            _w.configure(cursor="hand2")
+            _w.bind("<Button-1>", lambda e: self._cancel_current_job())
 
         # API 状态（点击可改 key）
         self._api_lbl = tk.Label(
@@ -706,6 +712,39 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    # -------------------- 更新检查 --------------------
+    def _check_update(self):
+        """启动后后台查 GitHub 最新 release；有新版走 _job_q 提示。
+        私有仓（404）/ 无网络 / 超时都静默跳过，不打扰。"""
+        def worker():
+            latest = check_latest()
+            if latest:
+                self._job_q.put(("update_found", latest))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _open_update_page(self):
+        if self._update_available:
+            import webbrowser
+            try:
+                webbrowser.open(RELEASE_URL)
+            except Exception:
+                pass
+
+    def _show_update_banner(self, latest: str):
+        """状态栏提示新版本（常驻 30s，可点击跳转 release 页）。"""
+        self._update_available = latest
+        try:
+            self._status_lbl.configure(
+                text=f"🆕 新版本 v{latest} 可用，点击下载", fg=C_BRAND_PR)
+            if self._status_clear_after:
+                try: self.root.after_cancel(self._status_clear_after)
+                except Exception: pass
+            self._status_clear_after = self.root.after(
+                30000, lambda: self._status_lbl.configure(text=""))
+        except Exception:
+            pass
+        self.log.info("发现新版本: v%s（当前 v%s）", latest, __version__)
+
     def _open_settings(self):
         dlg = tk.Toplevel(self.root)
         dlg.title("设置")
@@ -794,7 +833,9 @@ class App:
             txt.configure(fg=C_PLACE)
 
     def _on_input_click_paste(self, _e=None):
-        """点击原文框：剪贴板内容直接覆盖（无论框里有没有内容），并立即翻译提取。"""
+        """点击原文框：剪贴板内容直接覆盖并立即翻译提取。
+        智能判断：剪贴板内容和框里已有内容相同（刚粘贴过）时不覆盖——
+        这时候点框通常是想编辑/选中/移动光标，不该被反复打扰。"""
         try:
             content = self.root.clipboard_get()
         except Exception:
@@ -802,6 +843,10 @@ class App:
         if not content or not content.strip():
             return
         txt = self.input_text
+        current = txt.get("1.0", "end").strip()
+        if content.strip() == current:
+            # 剪贴板没更新过：视为用户想编辑已粘贴的内容，不动
+            return
         txt.delete("1.0", "end")
         if getattr(txt, "_placeholder_on", False):
             txt._placeholder_on = False
@@ -1089,7 +1134,9 @@ class App:
         if self._busy:
             return
         self._busy = True
-        self._flash_status("翻译中…", color=C_BRAND_PR)
+        self._job_seq += 1
+        seq = self._job_seq  # 本任务序号：取消/新任务后旧 worker 的消息按序号丢弃
+        self._flash_status("翻译中…（点击进度条取消）", color=C_BRAND_PR)
         # 显示并启动进度条（覆盖原 _flash_status 2.5 秒自动清空的问题——慢翻译时也能看到在跑）
         try:
             self._progress.pack(side="right", padx=(0, 6))
@@ -1101,17 +1148,33 @@ class App:
             try:
                 if kind == "translate":
                     result, kws, kw_zh, engine = self._do_translate(payload)
-                    self._job_q.put(("done_translate", (result, kws, kw_zh, payload, engine)))
-                    self._job_q.put(("idle", None))
+                    self._job_q.put(("done_translate", (seq, result, kws, kw_zh, payload, engine)))
+                    self._job_q.put(("idle", seq))
                 elif kind == "fetch":
                     title = fetch_title(payload)
-                    self._job_q.put(("done_fetch", title))
+                    self._job_q.put(("done_fetch", (seq, title)))
                     # fetch 成功故意不 put idle：由 done_fetch 处理器启动 translate，translate 完成才统一 idle
             except Exception as e:
-                self._job_q.put(("error", str(e)))
-                self._job_q.put(("idle", None))
+                self.log.warning("job[%s#%d] 异常: %s: %s", kind, seq, type(e).__name__, e)
+                self._job_q.put(("error", (seq, str(e))))
+                self._job_q.put(("idle", seq))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _cancel_current_job(self):
+        """取消进行中的翻译：序号 +1 让在途 worker 的结果被丢弃，立即恢复可输入。
+        （LLM 请求本身无法中断，但结果不再落地——不白屏、不覆盖后续输入）"""
+        if not self._busy:
+            return
+        self._job_seq += 1
+        self._busy = False
+        self._pending_translate = False
+        try:
+            self._progress.stop()
+            self._progress.pack_forget()
+        except Exception:
+            pass
+        self._flash_status("已取消", color=C_SUB)
 
     def _do_translate(self, title: str):
         client = self.llm_client
@@ -1144,12 +1207,19 @@ class App:
                         self._handle_job(kind, data)
                     except Exception as e:
                         self._diag(f"handle_job[{kind}] ERROR: {type(e).__name__}: {e}")
+                        self.log.exception("handle_job[%s] 失败", kind)
             except queue.Empty:
                 pass
         finally:
             self.root.after(120, self._poll_jobs)
 
     def _handle_job(self, kind, data):
+        # 带序号的消息先做陈旧检查：取消/新任务后旧 worker 的结果直接丢弃
+        if kind in ("done_translate", "done_fetch", "error", "idle"):
+            seq, data = data[0], data[1:]
+            if seq != self._job_seq:
+                return  # 已取消或已被新任务取代
+
         if kind == "idle":
             self._busy = False
             # 隐藏并停止进度条
@@ -1183,6 +1253,8 @@ class App:
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
             self._submit_job("translate", data)
+        elif kind == "update_found":
+            self._show_update_banner(data)
         elif kind == "ping_done":
             ok, model = data
             if ok:
@@ -1225,6 +1297,7 @@ class App:
                     with open(os.path.join(d, "hang.log"), "a", encoding="utf-8") as f:
                         f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
                                 f"主循环疑似卡死（心跳停滞 >8s）\n")
+                    self.log.error("主循环疑似卡死（心跳停滞 >8s）")
             except Exception:
                 pass
 
@@ -1232,10 +1305,25 @@ class App:
 # ===================== 单实例锁 =====================
 _MUTEX_NAME = "AmazonTranslator_SingleInstance_v28"
 _MUTEX_HANDLE = None
+_LOCK_FH = None  # macOS/Linux flock 句柄（保持引用防止 GC 释放锁）
 
 
 def _ensure_single_instance():
     if os.name != "nt":
+        # macOS / Linux：config 目录独占锁文件，锁不到 = 已有实例在跑
+        try:
+            import fcntl
+            from .config import config_dir
+            global _LOCK_FH
+            _LOCK_FH = open(config_dir() / "single_instance.lock", "w")
+            try:
+                fcntl.flock(_LOCK_FH, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (OSError, IOError):
+                sys.exit(0)  # 已有实例：静默退出
+        except ImportError:
+            pass
+        except Exception:
+            pass
         return
     try:
         import ctypes
@@ -1264,7 +1352,24 @@ def _focus_existing_window():
         pass
 
 
+def _set_dpi_awareness():
+    """必须在 tk.Tk() 创建**之前**调用：窗口创建后再设置 DPI 感知不会生效（已建的
+    窗口按旧 DPI 渲染，高分屏上模糊）。放 main() 最开头。"""
+    if os.name == "nt":
+        try:
+            import ctypes
+            try:
+                # Per-Monitor V2（Win10 1703+），失败再退到 System
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+
 def main():
+    _set_dpi_awareness()  # 必须在 Tk() 之前（晚了高 DPI 屏模糊）
+    setup_logger()
     _ensure_single_instance()
     root = tk.Tk()
     App(root)

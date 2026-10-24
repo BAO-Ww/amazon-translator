@@ -169,6 +169,15 @@ class LLMError(RuntimeError):
     pass
 
 
+def _log(msg: str):
+    """失败路径写 app.log（导入失败/磁盘问题不影响主流程）。"""
+    try:
+        from .applog import setup_logger
+        setup_logger().warning(msg)
+    except Exception:
+        pass
+
+
 class LLMClient:
     def __init__(
         self,
@@ -212,14 +221,17 @@ class LLMClient:
                 if attempt == 1:
                     time.sleep(1.0)
         if last_err is not None:
+            self._log(f"LLM 两次尝试均失败: {last_err}")
             raise last_err
 
         translation, kws_by_tier, kw_zh = self._parse(content, title)
 
         if not translation:
+            self._log("LLM 未返回有效译文")
             raise LLMError("大模型未返回有效译文")
         total = sum(len(v) for v in kws_by_tier.values())
         if total == 0:
+            self._log("LLM 未返回有效关键词")
             raise LLMError("大模型未返回有效关键词")
 
         _LLM_CACHE.put(self.model, title, {
@@ -361,4 +373,5 @@ class LLMClient:
             except Exception:
                 pass
 
+        _log(f"无法解析模型输出 JSON（前 300 字）: {text[:300]!r}")
         raise LLMError(f"无法从模型输出解析 JSON: {text[:200]}")

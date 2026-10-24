@@ -11,9 +11,11 @@ from pathlib import Path
 
 
 # 内置默认 API key（智谱 GLM-4-Flash 永久免费额度）。
-# 用户在本机 config.json 设置 api_key 后优先用本机的；没设置则 fallback 到这里，
-# 实现跨设备下载即用，无需每台电脑输入。GitHub repo 私有 + 智谱免费额度 = 风险可控。
-DEFAULT_API_KEY = 'eedf0a7a971d4a46823185dbabf8b04a.4AraKMykpsOerINf'
+# 源码里**不再明文存放**（防仓库泄露 / exe 反编译提取）：
+#   - 构建时 GitHub Actions 用 secrets.LLM_API_KEY 注入到这一行，成品 exe 开箱即用；
+#   - 从源码直接跑（未注入）则为空 → 离线模式，用户可在 config.json 里自配 api_key。
+# 用户在本机 config.json 设置 api_key 后优先用本机的。
+DEFAULT_API_KEY = ""  # CI 注入占位：secrets.LLM_API_KEY
 
 
 def config_dir() -> Path:
