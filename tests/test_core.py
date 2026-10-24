@@ -265,17 +265,23 @@ def test_resolve_asset_from_proxy_picks_platform(monkeypatch):
             "assets": {
                 "windows": {"name": "AmazonTranslator-Setup-2.8.9.exe",
                             "digest": "sha256:deadbeef"},
-                "macos": {"name": "AmazonTranslator-macOS-v2.8.9.dmg"},
+                "macos": {"name": "AmazonTranslator-macOS-v2.8.9.dmg",
+                          "digest": "sha256:cafebabe"},
             },
         }
     }))
-    asset = updater._resolve_asset_from_proxy("https://proxy.example.com", 5.0)
-    assert asset is not None
-    assert "download?asset=" in asset["url"]
-    assert asset["sha256"] == "deadbeef"
-    expected = ("AmazonTranslator-Setup-2.8.9.exe" if os.name == "nt"
-                else "AmazonTranslator-macOS-v2.8.9.dmg")
-    assert expected in asset["url"]
+    # 两个平台分支都要覆盖：CI 里 Windows 和 macOS 都会跑这份单测，
+    # 写成依赖 os.name 的断言会只在其中一种机器上失败（macOS 上就挂过一次）。
+    for plat, expect_name, expect_sha in (
+        ("nt", "AmazonTranslator-Setup-2.8.9.exe", "deadbeef"),
+        ("posix", "AmazonTranslator-macOS-v2.8.9.dmg", "cafebabe"),
+    ):
+        monkeypatch.setattr(updater.os, "name", plat)
+        asset = updater._resolve_asset_from_proxy("https://proxy.example.com", 5.0)
+        assert asset is not None, plat
+        assert "download?asset=" in asset["url"], plat
+        assert expect_name in asset["url"], (plat, asset["url"])
+        assert asset["sha256"] == expect_sha, (plat, asset)
 
 
 class _FakeResponse:
