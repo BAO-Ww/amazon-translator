@@ -45,8 +45,8 @@ global.fetch = async (url, opts = {}) => {
     });
   }
 
-  // releases/latest
-  if (url.includes("/releases/latest")) {
+  // releases/latest 和 releases/tags/vX.Y.Z
+  if (url.includes("/releases/latest") || url.includes("/releases/tags/")) {
     if (!opts.headers || !opts.headers.Authorization) {
       return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
     }
@@ -118,13 +118,54 @@ function check(name, cond, extra = "") {
     global.fetch = realFetch;
   }
 
-  // 4. /download 缺参数
+  // 4. /download 不带参数 → 自动选 Windows 安装包（同事下载用，链接永久有效）
   r = await worker.fetch(new Request("https://w.example.com/download"), ENV);
-  check("/download 缺 asset → 400", r.status === 400, "status=" + r.status);
+  check("/download 无参数 → 302（自动选包）", r.status === 302, "status=" + r.status);
+  check("/download 无参数选的是 Setup 安装包",
+    (r.headers.get("X-Asset-Name") || "") === "AmazonTranslator-Setup-2.9.0.exe",
+    r.headers.get("X-Asset-Name"));
+  check("/download 返回资产 digest（供客户端校验）",
+    (r.headers.get("X-Asset-Digest") || "") === "sha256:bbbb2222",
+    r.headers.get("X-Asset-Digest"));
+
+  // 4b. /download?platform=win
+  r = await worker.fetch(new Request("https://w.example.com/download?platform=win"), ENV);
+  check("/download?platform=win → 302", r.status === 302, "status=" + r.status);
+  check("/download?platform=win 选的是 Setup 安装包",
+    (r.headers.get("X-Asset-Name") || "") === "AmazonTranslator-Setup-2.9.0.exe",
+    r.headers.get("X-Asset-Name"));
+
+  // 4c. /download?platform=mac → dmg
+  r = await worker.fetch(new Request("https://w.example.com/download?platform=mac"), ENV);
+  check("/download?platform=mac 选的是 dmg",
+    (r.headers.get("X-Asset-Name") || "") === "AmazonTranslator-macOS-v2.9.0.dmg",
+    r.headers.get("X-Asset-Name"));
+
+  // 4d. 不带 platform → 从 User-Agent 猜
+  r = await worker.fetch(new Request("https://w.example.com/download",
+    { headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X)" } }), ENV);
+  check("/download 无 platform 时按 UA 识别 mac",
+    (r.headers.get("X-Asset-Name") || "") === "AmazonTranslator-macOS-v2.9.0.dmg",
+    r.headers.get("X-Asset-Name"));
+
+  // 4e. /latest 短链
+  r = await worker.fetch(new Request("https://w.example.com/latest?platform=win"), ENV);
+  check("/latest?platform=win → 302", r.status === 302, "status=" + r.status);
+
+  // 4f. 指定版本 → 走 tags 接口，不依赖 latest
+  r = await worker.fetch(new Request("https://w.example.com/download?platform=win&version=2.9.0"), ENV);
+  check("/download?version= 指定版本 → 302", r.status === 302, "status=" + r.status);
+  check("指定版本会请求 releases/tags 接口",
+    calls.some(c => String(c.url).includes("/releases/tags/v2.9.0")),
+    calls.map(c => c.url).filter(u => u.includes("tags")).join(","));
 
   // 5. /download 不存在的资产
   r = await worker.fetch(new Request("https://w.example.com/download?asset=nope.exe"), ENV);
   check("/download 资产不存在 → 404", r.status === 404, "status=" + r.status);
+  const j404 = await r.json();
+  check("/download 404 时列出可用资产（便于排查）",
+    Array.isArray(j404.available) && j404.available.length > 0,
+    JSON.stringify(j404.available));
 
   // 6. 未知路径
   r = await worker.fetch(new Request("https://w.example.com/whatever"), ENV);

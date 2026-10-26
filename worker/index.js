@@ -12,7 +12,10 @@
  * 路由：
  *   GET  /health              → {"ok":true,"repo":"...","latest":"2.8.9"}
  *   GET  /version             → {"version":"2.8.9","tag":"v2.8.9","assets":{...}}
- *   GET  /download?asset=xxx  → 302 到 GitHub 签名直链
+ *   GET  /download?asset=xxx  → 302 到 GitHub 签名直链（客户端内部用）
+ *   GET  /download?platform=win|mac        → 自动选该平台最新安装包（同事下载用，链接永久有效）
+ *   GET  /download?platform=win&version=2.10.1 → 指定版本的安装包
+ *   GET  /latest?platform=win  → 同上（短链）
  *
  * 环境变量（wrangler secret put）：
  *   GH_TOKEN   必需。PAT（fine-grained 最佳，只需这个仓的 Contents:Read）
@@ -84,6 +87,17 @@ async function fetchLatestRelease(env) {
   return { ok: true, data: await res.json() };
 }
 
+/** 取指定 tag 的 release（用于按版本号下载历史安装包） */
+async function fetchReleaseByTag(env, tag) {
+  const t = String(tag || "").trim().replace(/^v/, "");
+  if (!t) return { ok: false, status: 400, body: "missing version" };
+  const res = await gh(env, `/repos/${repoOf(env)}/releases/tags/v${t}`);
+  if (!res.ok) {
+    return { ok: false, status: res.status, body: await res.text() };
+  }
+  return { ok: true, data: await res.json() };
+}
+
 /** 资产打包成统一结构（带 digest = sha256，客户端下载后校验完整性） */
 function packAsset(a) {
   return {
@@ -115,6 +129,80 @@ function pickAssets(release) {
     out.macos = packAsset(mac);
   }
   return out;
+}
+
+/**
+ * 按平台挑单个安装包。
+ *   platform: "win" | "windows" | "mac" | "macos" | "darwin"
+ * 选包规则与 pickAssets 保持一致（Windows 优先 Setup 安装包）。
+ */
+function pickForPlatform(release, platform) {
+  const p = String(platform || "").toLowerCase();
+  const assets = release.assets || [];
+  const exes = assets.filter((a) => (a.name || "").toLowerCase().endsWith(".exe"));
+
+  if (p === "win" || p === "windows" || p === "exe" || p === "") {
+    const setup = exes.find((a) => (a.name || "").toLowerCase().includes("-setup-"));
+    if (setup) return setup;
+    if (exes[0]) return exes[0];
+    return null;
+  }
+  if (p === "mac" || p === "macos" || p === "darwin" || p === "dmg") {
+    return assets.find((a) => (a.name || "").toLowerCase().endsWith(".dmg")) || null;
+  }
+  return null;
+}
+
+/**
+ * 把一个 release 资产交给客户端。
+ * asset API + octet-stream：
+ *   GitHub 有两种行为 —— 老行为 302 到带签名的临时直链（省 Worker 流量），
+ *   新行为直接 200 返回二进制流（实测 2026-10 已是这种）。
+ * 两种都要支持，否则客户端下载 502。
+ */
+async function serveAsset(env, asset) {
+  const assetRes = await gh(
+    env,
+    `/repos/${repoOf(env)}/releases/assets/${asset.id}`,
+    "application/octet-stream"
+  );
+
+  // 情况一：302 签名直链 → 把客户端交给 GitHub CDN，Worker 不搬运流量
+  if (assetRes.status === 302) {
+    const location = assetRes.headers.get("Location") || "";
+    if (!location) return json({ error: "empty location" }, 502);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: location,
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store",
+        "X-Asset-Name": asset.name,
+        "X-Asset-Size": String(asset.size || 0),
+        "X-Asset-Digest": asset.digest || "",
+      },
+    });
+  }
+
+  // 情况二：200 二进制流 → 流式转发（不占 Worker 内存）
+  if (assetRes.status === 200) {
+    const h = {
+      "Content-Type": "application/octet-stream",
+      "Content-Disposition": `attachment; filename="${asset.name}"`,
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-store",
+      "X-Asset-Name": asset.name,
+      "X-Asset-Digest": asset.digest || "",
+    };
+    const len = assetRes.headers.get("Content-Length") || asset.size || 0;
+    if (len) h["Content-Length"] = String(len);
+    return new Response(assetRes.body, { status: 200, headers: h });
+  }
+
+  return json(
+    { error: "asset fetch failed", status: assetRes.status, detail: (await assetRes.text()).slice(0, 200) },
+    502
+  );
 }
 
 // ---------- 路由 ----------
@@ -167,65 +255,61 @@ export default {
       });
     }
 
-    if (path === "/download") {
+    if (path === "/download" || path === "/latest") {
       if (!checkKey(env, url, request)) return json({ error: "forbidden" }, 403);
       if (!tokenOf(env)) return json({ error: "GH_TOKEN not configured" }, 500);
 
       const assetName = url.searchParams.get("asset");
-      if (!assetName) return json({ error: "missing asset param" }, 400);
+      const platform = url.searchParams.get("platform") || url.searchParams.get("plat");
+      const version = url.searchParams.get("version") || url.searchParams.get("v");
 
-      const r = await fetchLatestRelease(env);
-      if (!r.ok) return json({ error: "github error", status: r.status }, 502);
+      // ── 情况一：显式给了 asset 名（客户端内部调用） ──
+      if (assetName) {
+        // 指定了版本号就用那个 tag 的 release，否则用 latest
+        const rel = version
+          ? await fetchReleaseByTag(env, version)
+          : await fetchLatestRelease(env);
+        if (!rel.ok) return json({ error: "github error", status: rel.status }, 502);
 
-      const asset = (r.data.assets || []).find(
-        (a) => a.name === assetName || a.id === Number(assetName)
-      );
-      if (!asset) return json({ error: "asset not found" }, 404);
-
-      // asset API + octet-stream：
-      //   GitHub 有两种行为 —— 老行为 302 到带签名的临时直链（省 Worker 流量），
-      //   新行为直接 200 返回二进制流（实测 2026-10 已是这种）。
-      // 两种都要支持，否则客户端下载 502。
-      const assetRes = await gh(
-        env,
-        `/repos/${repoOf(env)}/releases/assets/${asset.id}`,
-        "application/octet-stream"
-      );
-
-      // 情况一：302 签名直链 → 把客户端交给 GitHub CDN，Worker 不搬运流量
-      if (assetRes.status === 302) {
-        const location = assetRes.headers.get("Location") || "";
-        if (!location) return json({ error: "empty location" }, 502);
-        return new Response(null, {
-          status: 302,
-          headers: {
-            Location: location,
-            "Access-Control-Allow-Origin": "*",
-            "Cache-Control": "no-store",
-            "X-Asset-Name": asset.name,
-            "X-Asset-Size": String(asset.size || 0),
-          },
-        });
+        const asset = (rel.data.assets || []).find(
+          (a) => a.name === assetName || a.id === Number(assetName)
+        );
+        if (!asset) {
+          return json({
+            error: "asset not found",
+            hint: "指定 asset 名只在该版本内有效；同事下载请用 ?platform=win",
+            available: (rel.data.assets || []).map((a) => a.name),
+          }, 404);
+        }
+        return await serveAsset(env, asset);
       }
 
-      // 情况二：200 二进制流 → 流式转发（不占 Worker 内存）
-      if (assetRes.status === 200) {
-        const h = {
-          "Content-Type": "application/octet-stream",
-          "Content-Disposition": `attachment; filename="${asset.name}"`,
-          "Access-Control-Allow-Origin": "*",
-          "Cache-Control": "no-store",
-          "X-Asset-Name": asset.name,
-        };
-        const len = assetRes.headers.get("Content-Length") || asset.size || 0;
-        if (len) h["Content-Length"] = String(len);
-        return new Response(assetRes.body, { status: 200, headers: h });
+      // ── 情况二：按平台取（同事下载用） ──
+      // 不带 platform 时，从 User-Agent 猜；猜不出按 Windows（主用平台）
+      let plat = platform;
+      if (!plat) {
+        const ua = (request.headers.get("User-Agent") || "").toLowerCase();
+        plat = /mac|darwin|iphone/.test(ua) ? "mac" : "win";
       }
 
-      return json(
-        { error: "asset fetch failed", status: assetRes.status, detail: (await assetRes.text()).slice(0, 200) },
-        502
-      );
+      // 带 version 就取指定 tag，否则取 latest
+      const rel = version
+        ? await fetchReleaseByTag(env, version)
+        : await fetchLatestRelease(env);
+      if (!rel.ok) {
+        return json({ error: "github error", status: rel.status, detail: String(rel.body || "").slice(0, 200) }, 502);
+      }
+
+      const asset = pickForPlatform(rel.data, plat);
+      if (!asset) {
+        return json({
+          error: "no asset for platform",
+          platform: plat,
+          version: rel.data.tag_name,
+          available: (rel.data.assets || []).map((a) => a.name),
+        }, 404);
+      }
+      return await serveAsset(env, asset);
     }
 
     return json({ error: "not found", paths: ["/health", "/version", "/download"] }, 404);
