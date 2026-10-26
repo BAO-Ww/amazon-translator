@@ -937,8 +937,8 @@ class App:
                  font=_FONTS.f["ui"]).pack(anchor="w")
         tk.Label(
             card,
-            text="填自建代理地址（Cloudflare Worker 等）。仓库转私有后，"
-                 "软件靠它才能在界面内查版本并直接下载安装包。留空 = 直连 GitHub（仅公开仓可用）。",
+            text="已内置默认更新源（仓库转私有后也能查版本、直接下载安装包）。"
+                 "换自建代理就填这里；清空 = 只走 GitHub 直连（仅公开仓可用）。",
             bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
             wraplength=480, justify="left",
         ).pack(anchor="w", pady=(2, 6))
@@ -956,12 +956,22 @@ class App:
         Pill(src_row, "保存并测试", C_BRAND, "#ffffff",
               _FONTS.f["sub"], on_click=self._save_update_source,
               padx=12, pady=5).widget.pack(side="left", padx=(8, 0))
+        Pill(src_row, "恢复默认", C_BORDER, C_TEXT,
+              _FONTS.f["sub"], on_click=self._reset_update_source,
+              padx=12, pady=5).widget.pack(side="left", padx=(6, 0))
 
         self._settings_hint = tk.Label(
             card, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
             anchor="w", wraplength=480, justify="left",
         )
         self._settings_hint.pack(fill="x", pady=(6, 0))
+
+    def _reset_update_source(self):
+        """恢复默认更新源（删除本地配置项，回落到内置代理地址）。"""
+        app_config.reset_update_source()
+        self._update_src_var.set(app_config.get_update_source())
+        self._settings_hint.configure(
+            text=f"已恢复默认更新源：{app_config.get_update_source()}", fg=C_SUCCESS)
 
     def _save_update_source(self):
         """保存更新源地址并立即测试连通性（后台线程，结果回主线程）。"""
@@ -974,13 +984,18 @@ class App:
                 import requests
                 from .updater import _proxy_headers
                 if not url:
-                    # 清空源 = 回退 GitHub 直连，测一下能不能直连
-                    from .updater import _fetch_latest_tag
-                    tag = _fetch_latest_tag(6.0)
-                    ok = bool(tag)
-                    msg = f"已清空更新源。GitHub 直连{'可用（当前最新 %s）' % tag if ok else '不可用（仓库可能已转私有，请填代理地址）'}"
+                    # 清空 = 恢复默认更新源，测一下默认地址通不通
+                    url2 = app_config.get_update_source()
+                    r = requests.get(f"{url2}/version", timeout=8.0, headers=_proxy_headers())
+                    if r.status_code == 200:
+                        data = r.json() or {}
+                        ok = True
+                        msg = f"✓ 已恢复默认更新源，连接成功（最新 v{data.get('version', '?')}）"
+                    else:
+                        ok = False
+                        msg = f"✗ 默认更新源返回 HTTP {r.status_code}"
                 else:
-                    r = requests.get(f"{url}/version", timeout=6.0, headers=_proxy_headers())
+                    r = requests.get(f"{url}/version", timeout=8.0, headers=_proxy_headers())
                     if r.status_code == 200:
                         data = r.json() or {}
                         ok = True
@@ -1373,7 +1388,7 @@ class App:
                 if kind == "translate":
                     result, kws, kw_zh, engine = self._do_translate(payload)
                     self._job_q.put(("done_translate", (seq, result, kws, kw_zh, payload, engine)))
-                    self._job_q.put(("idle", seq))
+                    self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
                     title = fetch_title(payload)
                     self._job_q.put(("done_fetch", (seq, title)))
@@ -1381,7 +1396,7 @@ class App:
             except Exception as e:
                 self.log.warning("job[%s#%d] 异常: %s: %s", kind, seq, type(e).__name__, e)
                 self._job_q.put(("error", (seq, str(e))))
-                self._job_q.put(("idle", seq))
+                self._job_q.put(("idle", (seq,)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1440,7 +1455,18 @@ class App:
     def _handle_job(self, kind, data):
         # 带序号的消息先做陈旧检查：取消/新任务后旧 worker 的结果直接丢弃
         if kind in ("done_translate", "done_fetch", "error", "idle"):
-            seq, data = data[0], data[1:]
+            # 格式契约：带序号的消息，data 必须是 (seq, ...) 的元组。
+            # ⚠ 历史坑（v2.10.0 死机）：idle 消息曾传裸整数 seq，data[0] 抛 TypeError，
+            # 异常被 _poll_jobs 的 try/except 吞掉，而 _busy 永远停在 True →
+            # 之后输入什么都不翻译、进度条一直转，界面表现为"卡死"。
+            # 这里做防御性解包：任何格式问题都不允许把状态机锁死（idle 尤其要复位 busy）。
+            try:
+                seq, data = data[0], data[1:]
+            except Exception as e:
+                self.log.warning("job 消息格式异常 [%s]: %s: %s", kind, type(e).__name__, e)
+                if kind == "idle":
+                    self._busy = False
+                return
             if seq != self._job_seq:
                 return  # 已取消或已被新任务取代
 
@@ -1469,14 +1495,17 @@ class App:
             self._render_keywords(kws, engine, kw_zh)
             self._flash_status(f"完成 · {engine}")
         elif kind == "done_fetch":
+            # data 是解包后的 (title,) —— 取字符串本身，别把元组塞进 Text
+            # （曾渲染成 "{'Shutter End Caps'}"，翻译请求也收到元组）
+            title = str(data[0]) if data else ""
             self.input_text.delete("1.0", "end")
             self.input_text._placeholder_on = False
-            self.input_text.insert("1.0", data)
+            self.input_text.insert("1.0", title)
             self.input_text.configure(fg=C_TEXT)
-            self._auto_last = data
+            self._auto_last = title
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
-            self._submit_job("translate", data)
+            self._submit_job("translate", title)
         elif kind == "update_found":
             self._show_update_banner(data)
         elif kind == "settings_hint":
@@ -1504,7 +1533,8 @@ class App:
                 self._flash_status("连接失败，请检查网络", color="#c0392b")
         elif kind == "error":
             self._busy = False
-            self._flash_status(f"出错了：{data}", color="#c0392b")
+            msg = str(data[0]) if data else "未知错误"
+            self._flash_status(f"出错了：{msg}", color="#c0392b")
 
     # -------------------- 心跳 / 看门狗 --------------------
     def _start_watchdog(self):

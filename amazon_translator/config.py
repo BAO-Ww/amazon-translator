@@ -17,6 +17,13 @@ from pathlib import Path
 # 用户在本机 config.json 设置 api_key 后优先用本机的。
 DEFAULT_API_KEY = ""  # CI 注入占位：secrets.LLM_API_KEY
 
+# 内置默认更新源（自建 Cloudflare Worker 代理）。
+# 为什么硬编码：仓库转私有后 GitHub 匿名 API 返回 404，软件会**静默失去**更新能力，
+# 而同事装上后根本不知道要去设置里手填地址。硬编码 = 开箱即用，行为与 ModelLookup 一致
+# （它的 CLOUD_HOST 也是写死在客户端代码里的）。
+# 服务端持有 PAT，客户端不含任何凭证；地址公开无妨（下载走 GitHub 签名直链）。
+DEFAULT_UPDATE_SOURCE = "https://at.tingjiabaobao.de5.net"
+
 
 def config_dir() -> Path:
     if sys.platform == "darwin":
@@ -81,23 +88,39 @@ def set_api_key(key: str):
 
 
 def get_update_source() -> str:
-    """自建更新源地址（Cloudflare Worker 等中转服务）。
+    """更新源地址（Cloudflare Worker 等中转服务）。
 
     仓库转私有后，GitHub API 匿名访问返回 404，自动更新会失效；
     配了这个地址就改走代理源，服务端持有 PAT，客户端不含任何凭证。
-    留空 = 只用 GitHub 官方直连（公开仓时可用）。
+
+    语义（**空值也回落默认**）：
+    - 没有 update_source 键，或值为空 → 用内置默认代理
+    - 有非空地址 → 用它（用户自建代理）
+    ⚠ 为什么空值不能表示"禁用代理"：老版本（v2.10.0）写进 config.json 的就是空串，
+      若按"空=禁用"处理，升级后的同事仍会走 GitHub 直连，仓库一转私有就静默失效 ——
+      正是要避免的情况。要换代理直接填地址即可，不需要"禁用"这个选项。
     """
-    return str(load_config().get("update_source", "") or "").strip().rstrip("/")
+    url = str(load_config().get("update_source", "") or "").strip().rstrip("/")
+    return url or DEFAULT_UPDATE_SOURCE.strip().rstrip("/")
 
 
 def set_update_source(url: str):
+    """设置更新源地址。传空串 = 恢复默认（删除该项，让取值回落到内置默认）。"""
     cfg = load_config()
     url = (url or "").strip().rstrip("/")
     if url:
         cfg["update_source"] = url
     else:
-        cfg["update_source"] = ""
+        cfg.pop("update_source", None)
     save_config(cfg)
+
+
+def reset_update_source():
+    """恢复默认更新源（删除配置项，让 get_update_source 回落到内置默认值）。"""
+    cfg = load_config()
+    if "update_source" in cfg:
+        cfg.pop("update_source", None)
+        save_config(cfg)
 
 
 def get_update_access_key() -> str:

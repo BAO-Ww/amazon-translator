@@ -26,8 +26,20 @@
  */
 
 // ---------- 配置 ----------
-const REPO = "BAO-Ww/amazon-translator";
-const ACCESS_KEY = "";   // 留空 = 不鉴权（任何人都能查版本/下载）；建议填一串随机串
+// ⚠ 所有密钥一律从 env 读（wrangler secret）。曾经写成裸全局变量 GH_TOKEN，
+//   真实 Workers 运行时它是 undefined → ReferenceError，整个 Worker 500。
+//   （本地测试靠 global.GH_TOKEN 蒙混过关，才没暴露。）
+const DEFAULT_REPO = "BAO-Ww/amazon-translator";
+
+function repoOf(env) {
+  return (env && env.REPO) || DEFAULT_REPO;
+}
+function tokenOf(env) {
+  return (env && env.GH_TOKEN) || "";
+}
+function accessKeyOf(env) {
+  return (env && env.ACCESS_KEY) || "";
+}
 
 // ---------- 工具 ----------
 function json(data, status = 200, headers = {}) {
@@ -42,11 +54,11 @@ function json(data, status = 200, headers = {}) {
   });
 }
 
-async function gh(path, accept = "application/vnd.github+json") {
+async function gh(env, path, accept = "application/vnd.github+json") {
   const url = `https://api.github.com${path}`;
   const res = await fetch(url, {
     headers: {
-      "Authorization": `Bearer ${GH_TOKEN}`,
+      "Authorization": `Bearer ${tokenOf(env)}`,
       "Accept": accept,
       "User-Agent": "amazon-translator-update-proxy",
       "X-GitHub-Api-Version": "2022-11-28",
@@ -56,15 +68,16 @@ async function gh(path, accept = "application/vnd.github+json") {
 }
 
 /** 校验访问密钥：优先 X-Access-Key 头，其次 ?key= 查询参数 */
-function checkKey(url, request) {
-  if (!ACCESS_KEY) return true;
+function checkKey(env, url, request) {
+  const need = accessKeyOf(env);
+  if (!need) return true;
   const provided = request.headers.get("X-Access-Key") || url.searchParams.get("key");
-  return provided === ACCESS_KEY;
+  return provided === need;
 }
 
 /** 取 latest release 对象 */
-async function fetchLatestRelease() {
-  const res = await gh(`/repos/${REPO}/releases/latest`);
+async function fetchLatestRelease(env) {
+  const res = await gh(env, `/repos/${repoOf(env)}/releases/latest`);
   if (!res.ok) {
     return { ok: false, status: res.status, body: await res.text() };
   }
@@ -124,21 +137,21 @@ export default {
     }
 
     if (path === "/health") {
-      if (!GH_TOKEN) return json({ ok: false, error: "GH_TOKEN not configured" }, 500);
-      const r = await fetchLatestRelease();
+      if (!tokenOf(env)) return json({ ok: false, error: "GH_TOKEN not configured" }, 500);
+      const r = await fetchLatestRelease(env);
       return json({
         ok: r.ok,
-        repo: REPO,
+        repo: repoOf(env),
         latest: r.ok ? (r.data.tag_name || "") : null,
         status: r.status,
       });
     }
 
     if (path === "/version") {
-      if (!checkKey(url, request)) return json({ error: "forbidden" }, 403);
-      if (!GH_TOKEN) return json({ error: "GH_TOKEN not configured" }, 500);
+      if (!checkKey(env, url, request)) return json({ error: "forbidden" }, 403);
+      if (!tokenOf(env)) return json({ error: "GH_TOKEN not configured" }, 500);
 
-      const r = await fetchLatestRelease();
+      const r = await fetchLatestRelease(env);
       if (!r.ok) {
         return json({ error: "github error", status: r.status, detail: r.body.slice(0, 200) }, 502);
       }
@@ -155,13 +168,13 @@ export default {
     }
 
     if (path === "/download") {
-      if (!checkKey(url, request)) return json({ error: "forbidden" }, 403);
-      if (!GH_TOKEN) return json({ error: "GH_TOKEN not configured" }, 500);
+      if (!checkKey(env, url, request)) return json({ error: "forbidden" }, 403);
+      if (!tokenOf(env)) return json({ error: "GH_TOKEN not configured" }, 500);
 
       const assetName = url.searchParams.get("asset");
       if (!assetName) return json({ error: "missing asset param" }, 400);
 
-      const r = await fetchLatestRelease();
+      const r = await fetchLatestRelease(env);
       if (!r.ok) return json({ error: "github error", status: r.status }, 502);
 
       const asset = (r.data.assets || []).find(
@@ -169,31 +182,50 @@ export default {
       );
       if (!asset) return json({ error: "asset not found" }, 404);
 
-      // asset API + octet-stream → GitHub 返回 302 到带签名的临时直链
+      // asset API + octet-stream：
+      //   GitHub 有两种行为 —— 老行为 302 到带签名的临时直链（省 Worker 流量），
+      //   新行为直接 200 返回二进制流（实测 2026-10 已是这种）。
+      // 两种都要支持，否则客户端下载 502。
       const assetRes = await gh(
-        `/repos/${REPO}/releases/assets/${asset.id}`,
+        env,
+        `/repos/${repoOf(env)}/releases/assets/${asset.id}`,
         "application/octet-stream"
       );
-      if (assetRes.status !== 302) {
-        return json(
-          { error: "no signed url", status: assetRes.status, detail: (await assetRes.text()).slice(0, 200) },
-          502
-        );
-      }
-      const location = assetRes.headers.get("Location") || "";
-      if (!location) return json({ error: "empty location" }, 502);
 
-      // 直接 302 把客户端交给 GitHub CDN，Worker 不搬运 26MB 流量
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: location,
+      // 情况一：302 签名直链 → 把客户端交给 GitHub CDN，Worker 不搬运流量
+      if (assetRes.status === 302) {
+        const location = assetRes.headers.get("Location") || "";
+        if (!location) return json({ error: "empty location" }, 502);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: location,
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "no-store",
+            "X-Asset-Name": asset.name,
+            "X-Asset-Size": String(asset.size || 0),
+          },
+        });
+      }
+
+      // 情况二：200 二进制流 → 流式转发（不占 Worker 内存）
+      if (assetRes.status === 200) {
+        const h = {
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": `attachment; filename="${asset.name}"`,
           "Access-Control-Allow-Origin": "*",
           "Cache-Control": "no-store",
           "X-Asset-Name": asset.name,
-          "X-Asset-Size": String(asset.size || 0),
-        },
-      });
+        };
+        const len = assetRes.headers.get("Content-Length") || asset.size || 0;
+        if (len) h["Content-Length"] = String(len);
+        return new Response(assetRes.body, { status: 200, headers: h });
+      }
+
+      return json(
+        { error: "asset fetch failed", status: assetRes.status, detail: (await assetRes.text()).slice(0, 200) },
+        502
+      );
     }
 
     return json({ error: "not found", paths: ["/health", "/version", "/download"] }, 404);

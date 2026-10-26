@@ -50,6 +50,12 @@ jobs:
       - name: Unit tests (纯逻辑，不碰网络/GUI)
         run: python -m pytest tests -q
 
+      - name: Worker 单元测试 (更新代理的路由逻辑，mock GitHub 不打真网络)
+        shell: bash
+        run: |
+          node --version
+          node worker/worker_test.js
+
       - name: Smoke test (import 全链，防打包出缺依赖/NameError 的版本)
         run: python -c "import main, amazon_translator.ui, amazon_translator.llm, amazon_translator.translator, amazon_translator.keywords, amazon_translator.amazon_scraper, amazon_translator.config, amazon_translator.updater, amazon_translator.applog; print('smoke OK')"
 

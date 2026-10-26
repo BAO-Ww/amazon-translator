@@ -55,10 +55,14 @@ def _log(msg: str):
 
 
 def _proxy_source() -> str:
-    """读取用户配置的自建更新源地址（Worker）。没配返回空串。"""
+    """更新源地址：用户配置优先，否则用内置默认代理（config.get_update_source）。
+
+    默认值是硬编码的自建 Worker —— 仓库转私有后 GitHub 直连会静默失效，
+    而同事装上后不可能知道要去设置里手填。默认有值 = 开箱即用。
+    """
     try:
-        from .config import load_config
-        return str(load_config().get("update_source", "") or "").strip().rstrip("/")
+        from .config import get_update_source
+        return (get_update_source() or "").strip().rstrip("/")
     except Exception:
         return ""
 
@@ -77,14 +81,18 @@ def _access_key() -> str:
 def check_latest(timeout: float = 6.0) -> Optional[str]:
     """返回最新版本号（如 "2.8.9"）；失败 / 无新版 / 无法判断时返回 None。
 
-    依次尝试：自建代理源 → GitHub 官方直连。任一成功即返回。
+    依次尝试：自建代理源 → GitHub 官方直连。
+    ⚠ 不要在第一个源就 return None：代理源可能是缓存/受限（返回旧版本），
+      而 GitHub 直连才是最新的 —— 那样会漏报更新。改成"任一源有新版就报"。
     """
+    newest = None
     for tag in _fetch_tags(timeout):
         latest = tag[1:] if tag.startswith("v") else tag
-        if is_newer(latest, __version__):
-            return latest
-        return None
-    return None
+        if not is_newer(latest, __version__):
+            continue
+        if newest is None or is_newer(latest, newest):
+            newest = latest
+    return newest
 
 
 def _fetch_tags(timeout: float) -> list[str]:

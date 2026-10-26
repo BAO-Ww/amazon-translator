@@ -131,12 +131,16 @@ def test_config_key_semantics(tmp_path, monkeypatch):
 # ---------------- 更新源配置 ----------------
 
 def test_update_source_config(tmp_path, monkeypatch):
-    """更新源配置读写：存进去能读出来，尾部斜杠会被规整。"""
+    """更新源配置读写：存进去能读出来，尾部斜杠会被规整。
+
+    语义：内置默认值是自建 Worker 代理（仓库转私有后仍能更新），
+    空值也回落到默认 —— 老版本 config.json 里写的就是空串。
+    """
     from amazon_translator import config as cfg
     monkeypatch.setattr(cfg, "config_path", lambda: tmp_path / "config.json")
 
-    # 全新设备 → 空（只用 GitHub 直连）
-    assert cfg.get_update_source() == ""
+    # 全新设备 → 内置默认代理（不是空）
+    assert cfg.get_update_source() == cfg.DEFAULT_UPDATE_SOURCE
     assert cfg.get_update_access_key() == ""
 
     cfg.set_update_source("https://proxy.example.com/")
@@ -145,8 +149,29 @@ def test_update_source_config(tmp_path, monkeypatch):
     cfg.set_update_access_key("secret-123")
     assert cfg.get_update_access_key() == "secret-123"
 
+    # 清空 = 恢复默认（不是"禁用代理"）
     cfg.set_update_source("")
-    assert cfg.get_update_source() == ""
+    assert cfg.get_update_source() == cfg.DEFAULT_UPDATE_SOURCE
+
+
+def test_update_source_default_survives_legacy_empty_value(tmp_path, monkeypatch):
+    """老版本 config.json 里 update_source="" → 升级后仍用默认代理（转私有不失效）。"""
+    import json
+    from amazon_translator import config as cfg
+    monkeypatch.setattr(cfg, "config_path", lambda: tmp_path / "config.json")
+    (tmp_path / "config.json").write_text(
+        json.dumps({"api_key": "k", "update_source": ""}), encoding="utf-8")
+    assert cfg.get_update_source() == cfg.DEFAULT_UPDATE_SOURCE
+
+
+def test_reset_update_source_restores_default(tmp_path, monkeypatch):
+    """恢复默认：删除配置项 → 取值回落到内置默认值。"""
+    from amazon_translator import config as cfg
+    monkeypatch.setattr(cfg, "config_path", lambda: tmp_path / "config.json")
+    cfg.set_update_source("https://proxy.example.com")
+    assert cfg.get_update_source() == "https://proxy.example.com"
+    cfg.reset_update_source()
+    assert cfg.get_update_source() == cfg.DEFAULT_UPDATE_SOURCE
 
 
 # ---------------- 更新源降级逻辑 ----------------
@@ -187,6 +212,67 @@ def test_check_latest_uses_newer_only(monkeypatch):
     from amazon_translator import updater
     monkeypatch.setattr(updater, "_fetch_tags", lambda t: ["v1.0.0"])
     assert updater.check_latest(1.0) is None
+
+
+def test_check_latest_does_not_miss_newer_source(monkeypatch):
+    """代理源返回旧版本、GitHub 直连有新版 → 仍要报更新。
+
+    回归：早期实现"第一个源不新就 return None"，代理源一旦缓存旧版本
+    （或被限流返回旧 tag），真实的新版本就被漏报，用户永远收不到更新提醒。
+    """
+    from amazon_translator import updater
+    monkeypatch.setattr(updater, "_fetch_tags", lambda t: ["v1.0.0", "v99.0.0"])
+    assert updater.check_latest(1.0) == "99.0.0"
+
+
+def test_check_latest_takes_highest_across_sources(monkeypatch):
+    """多个源都有新版 → 取最高那个。"""
+    from amazon_translator import updater
+    monkeypatch.setattr(updater, "_fetch_tags", lambda t: ["v99.0.0", "v98.0.0"])
+    assert updater.check_latest(1.0) == "99.0.0"
+
+
+# ---------------- 死机回归（v2.10.0 的 idle 消息格式不匹配） ----------------
+
+def _ui_source() -> str:
+    p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "amazon_translator", "ui.py")
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def test_idle_message_uses_tuple_contract():
+    """idle 消息必须传 (seq,) 元组。
+
+    回归（v2.10.0 死机）：idle 传裸整数 seq，消费端 data[0] 抛 TypeError，
+    异常被吞掉后 _busy 永远为 True → 之后输入什么都不翻译、进度条一直转。
+    """
+    import re
+    src = _ui_source()
+    puts = re.findall(r'put\(\("idle",\s*(\([^)]*\))', src)
+    assert puts, "找不到 idle 投递点"
+    assert all(p == "(seq,)" for p in puts), f"idle 消息格式不对: {puts}"
+    assert 'put(("idle", seq))' not in src
+
+
+def test_handle_job_guards_against_bad_message_shape():
+    """消费端必须有防御性解包：格式错也不能把状态机锁死。"""
+    src = _ui_source()
+    assert "job 消息格式异常" in src, "缺少防御性解包"
+    # idle 消息异常时必须复位 busy
+    assert 'if kind == "idle":' in src
+
+
+def test_done_fetch_inserts_plain_string():
+    """done_fetch 要取 data[0] 的字符串，不能把整个元组塞进 Text。
+
+    回归：曾把元组直接 insert，界面渲染成 "{'Shutter End Caps'}"，
+    翻译请求也收到元组而不是标题字符串。
+    """
+    src = _ui_source()
+    block = src.split('elif kind == "done_fetch":')[1].split("elif kind ==")[0]
+    assert 'insert("1.0", data)' not in block, "done_fetch 仍在直接插入元组"
+    assert "data[0]" in block
 
 
 def test_asset_kind_classification():
