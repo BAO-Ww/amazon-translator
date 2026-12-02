@@ -1429,14 +1429,36 @@ class App:
                 # LLM 抛错，明确告诉用户走了离线 + 错误原因（不要静默 pass）
                 return self._fallback_with_flag(title, f"llm_error: {str(e)[:80]}")
         result = self.translator.translate(title)
+        kws, kw_zh = self._offline_keywords_with_zh(title)
+        return result, kws, kw_zh, "no_api_key"
+
+    def _offline_keywords_with_zh(self, title: str):
+        """离线词典关键词 + 中文对照。
+
+        离线路径没有 LLM 的 kw_zh，用内置多端点翻译器把每条关键词
+        翻成中文（带本地缓存；单条失败就跳过，不给 chip 添垃圾）。
+        """
         kws = extract_keywords_tiered(title)
-        return result, kws, {}, "no_api_key"
+        kw_zh: dict[str, str] = {}
+        seen: set[str] = set()
+        for tier_kws in kws.values():
+            for kw in tier_kws:
+                if kw in seen or len(seen) >= 12:
+                    continue
+                seen.add(kw)
+                try:
+                    zh = self.translator.translate(kw)
+                except Exception:
+                    continue
+                if zh and not zh.startswith("[翻译失败]"):
+                    kw_zh[kw] = zh
+        return kws, kw_zh
 
     def _fallback_with_flag(self, title: str, reason: str):
         """LLM 失败时返回离线结果，并把失败原因塞进 engine 标记，UI 会显示出来。"""
         result = self.translator.translate(title)
-        kws = extract_keywords_tiered(title)
-        return result, kws, {}, reason
+        kws, kw_zh = self._offline_keywords_with_zh(title)
+        return result, kws, kw_zh, reason
 
     def _poll_jobs(self):
         try:

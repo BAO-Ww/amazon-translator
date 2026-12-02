@@ -27,6 +27,9 @@ import requests
 
 DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 DEFAULT_MODEL = "glm-4.7-flash"
+# 4.7-Flash 高峰期常返 HTTP 429/1305（容量限流）。同 key 的老 4-Flash
+# 永久免费且基本不限流，作为自动降级备胎（精准度略低，但好过离线词典）。
+FALLBACK_MODEL = "glm-4-flash-250414"
 
 _SYSTEM = (
     "你是亚马逊跨境电商选品专家，精通英文产品标题的中文翻译与三档精准关键词提炼。"
@@ -218,6 +221,15 @@ class LLMClient:
                 break
             except LLMError as e:
                 last_err = e
+                # 4.7-Flash 容量限流 → 自动降级到老 4-Flash（同 key，不限流）
+                if "容量限流" in str(e) and self.model != FALLBACK_MODEL:
+                    try:
+                        _log(f"{self.model} 容量限流，自动降级到 {FALLBACK_MODEL}")
+                        content = self._chat(title, model=FALLBACK_MODEL)
+                        last_err = None
+                        break
+                    except LLMError as e2:
+                        last_err = e2
                 if attempt == 1:
                     time.sleep(1.0)
         if last_err is not None:
@@ -271,11 +283,11 @@ class LLMClient:
             return False
 
     # ------------------------------------------------------------------
-    def _chat(self, title: str) -> str:
+    def _chat(self, title: str, model: str | None = None) -> str:
         prompt = _PROMPT_TEMPLATE.format(title=title)
         url = f"{self.base_url}/chat/completions"
         payload = {
-            "model": self.model,
+            "model": model or self.model,
             "messages": [
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": prompt},
