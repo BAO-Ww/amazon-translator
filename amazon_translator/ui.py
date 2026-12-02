@@ -26,7 +26,7 @@ from . import config as app_config
 from . import __version__
 from .updater import (
     check_latest, RELEASE_URL, download_update, open_in_file_manager,
-    install_update, is_installed_instance,
+    install_update, is_installed_instance, mac_auto_update_possible,
 )
 from .applog import setup_logger
 
@@ -813,8 +813,9 @@ class App:
         self._update_dl_path = path
         self.log.info("新版本已下载: %s（类型 %s）", path, asset.get("kind"))
 
-        # 安装版 + 安装包 → 静默安装：杀旧实例 → 装 → 自动重开，用户什么都不用做
-        if asset.get("kind") == "installer" and is_installed_instance():
+        # Windows 安装版 / macOS .app 形态 → 自动升级：杀旧实例 → 装 → 自动重开
+        mac_auto = asset.get("kind") == "dmg" and mac_auto_update_possible()
+        if (asset.get("kind") == "installer" and is_installed_instance()) or mac_auto:
             try:
                 self._status_lbl.configure(
                     text="⚙ 正在安装新版，软件即将关闭…", fg=C_BRAND_PR)

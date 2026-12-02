@@ -425,22 +425,133 @@ def is_installed_instance() -> bool:
         return False
 
 
+# --------------------------- macOS 自动升级 ---------------------------
+
+def _mac_app_bundle() -> str:
+    """当前运行中的 .app 包路径；不在 macOS / 不在 .app 里 / 位置不可写返回空串。
+
+    PyInstaller onedir 的 macOS 产物：sys.executable =
+    <X>.app/Contents/MacOS/<bin>，往上三级就是 .app 包。
+    从 DMG 卷（/Volumes，只读）里直接运行时不支持自动覆盖。
+    """
+    if sys.platform != "darwin":
+        return ""
+    try:
+        exe = os.path.abspath(sys.executable)
+        parts = exe.split(os.sep)
+        for i in range(len(parts) - 1, -1, -1):
+            if parts[i].endswith(".app"):
+                bundle = os.sep.join(parts[:i + 1])
+                parent = os.path.dirname(bundle)
+                if bundle.startswith("/Volumes/") or not os.access(parent, os.W_OK):
+                    return ""
+                return bundle
+    except Exception:
+        pass
+    return ""
+
+
+def mac_auto_update_possible() -> bool:
+    """macOS 当前形态是否支持下载后自动升级（dmg 覆盖本 .app 并重启）。"""
+    return sys.platform == "darwin" and bool(_mac_app_bundle())
+
+
+def _build_mac_update_sh(dmg_path: str, app_path: str, tmp: str) -> list[str]:
+    """生成 macOS 升级帮助脚本（纯函数，便于单测）。
+
+    顺序：等 2 秒（本进程退出）→ 挂载 dmg（只读）→ ditto 覆盖 .app
+    → 清 xattr（Gatekeeper 兜底）→ 卸载 → 重启新版。
+    全程写日志，失败可追溯。
+    """
+    import shlex
+    logf = os.path.join(tmp, "AmazonTranslator-Update-mac.log")
+    q = lambda p: shlex.quote(p)
+    return [
+        "#!/bin/bash",
+        f"echo \"[$(date)] mac update start\" > {q(logf)}",
+        "sleep 2",
+        f"MNT=$(hdiutil attach -nobrowse -readonly {q(dmg_path)} "
+        f"| awk '$NF ~ /^\\/Volumes\\// {{print $NF}}' | tail -1) >> {q(logf)} 2>&1",
+        f'if [ -z "$MNT" ]; then echo "mount failed" >> {q(logf)}; exit 1; fi',
+        f'APP_NAME=$(basename {q(app_path)})',
+        f'ditto "$MNT/$APP_NAME" {q(app_path)} >> {q(logf)} 2>&1 || '
+        f'{{ echo "ditto failed" >> {q(logf)}; hdiutil detach "$MNT" -quiet; exit 1; }}',
+        f'xattr -cr {q(app_path)} >> {q(logf)} 2>&1',
+        f'hdiutil detach "$MNT" -quiet >> {q(logf)} 2>&1',
+        f'open {q(app_path)} >> {q(logf)} 2>&1',
+        f'echo "[$(date)] mac update done" >> {q(logf)}',
+    ]
+
+
+def _launch_mac_install(dmg_path: str) -> bool:
+    """起一个脱离本进程的 bash 帮助进程：挂载 dmg → 覆盖 .app → 重启新版。
+
+    本进程随后 os._exit(0) 让位（脚本先 sleep 2 等本进程完全退出再动文件）。
+    """
+    if sys.platform != "darwin":
+        return False
+    bundle = _mac_app_bundle()
+    if not bundle:
+        return False
+    tmp = tempfile.gettempdir()
+    sh_path = os.path.join(tmp, "at_update_mac.sh")
+    lines = _build_mac_update_sh(dmg_path, bundle, tmp)
+    try:
+        with io.open(sh_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(sh_path, 0o755)
+    except Exception as e:
+        _log(f"写 mac 升级脚本失败: {type(e).__name__}: {e}")
+        return False
+
+    try:
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not (k.startswith("_PYI") or k == "_MEIPASS2")
+        }
+        subprocess.Popen(
+            ["/bin/bash", sh_path],
+            start_new_session=True,
+            env=clean_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        _log(f"启动 mac 升级帮助进程失败: {type(e).__name__}: {e}")
+        return False
+
+    _log("mac 升级帮助进程已启动，软件即将关闭并覆盖安装新版")
+    time.sleep(1.5)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+    except Exception:
+        pass
+    return True
+
+
 def install_update(asset: dict) -> bool:
     """把下载好的安装包装上。
 
     Windows 安装版：写一个独立 .cmd 帮助进程 → 杀旧实例 → 静默安装 → 拉起新版。
-    本进程随后 os._exit 让位（安装器要覆盖本 exe，文件被占用会失败）。
+    macOS dmg：写一个独立 .sh 帮助进程 → 挂载 dmg → ditto 覆盖本 .app → 重启新版。
+    本进程随后 os._exit 让位（安装器要覆盖本程序，文件被占用会失败）。
     返回 False 表示无法自动安装，调用方应改为提示用户手动运行。
     """
-    if os.name != "nt":
-        return False
     path = str(asset.get("path") or "")
     if not path or not os.path.exists(path):
         return False
-    if asset.get("kind") != "installer":
-        # 裸 exe 装不了（不是安装包），交给用户手动处理
-        return False
-    return _launch_silent_install(path)
+    if os.name == "nt":
+        if asset.get("kind") != "installer":
+            # 裸 exe 装不了（不是安装包），交给用户手动处理
+            return False
+        return _launch_silent_install(path)
+    if sys.platform == "darwin":
+        if asset.get("kind") != "dmg":
+            return False
+        return _launch_mac_install(path)
+    return False
 
 
 def _build_update_bat(setup_path: str, tmp: str) -> list[str]:

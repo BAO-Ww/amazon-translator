@@ -398,3 +398,28 @@ class _FakeRequests:
             return _FakeResponse(self.routes[url])
         return _FakeResponse({"error": "not found"}, status=404)
 
+
+
+def test_build_mac_update_sh_script():
+    """macOS 升级脚本：挂载 → 覆盖 → 清属性 → 卸载 → 重启，顺序与引号都对。"""
+    from amazon_translator import updater
+    lines = updater._build_mac_update_sh(
+        "/tmp/my x.dmg", "/Applications/AmazonTranslator.app", "/tmp")
+    text = "\n".join(lines)
+    assert lines[0] == "#!/bin/bash"
+    assert "hdiutil attach" in text and "ditto" in text
+    assert "hdiutil detach" in text and "open " in text
+    # 顺序：先挂载、再覆盖、再卸载、最后重启
+    assert (text.index("hdiutil attach") < text.index("ditto")
+            < text.index("hdiutil detach") < text.index("open "))
+    # 路径必须经 shlex.quote（防空格路径被拆词）
+    assert "'/tmp/my x.dmg'" in text
+    assert "/Applications/AmazonTranslator.app" in text
+    # 带日志落盘，失败可追溯
+    assert "AmazonTranslator-Update-mac.log" in text
+
+
+def test_mac_auto_update_possible_non_mac(monkeypatch):
+    from amazon_translator import updater
+    monkeypatch.setattr(updater.sys, "platform", "win32")
+    assert updater.mac_auto_update_possible() is False
