@@ -63,16 +63,21 @@ _PROMPT_TEMPLATE = (
     "  先想清楚：这个商品到底是什么？是成品，还是某个成品的配件/耗材/替换件？\n"
     "  标题里常同时出现『商品本身』和『它适配的主产品』，必须分清。\n\n"
 
-    "【第三步：三档关键词（每一条都是标题里的连续原文片段）】\n"
-    "  按标题里的自然意群切分，照抄连续片段即可，不要自己组词。\n"
-    "  - precise 精准词：标题里直接点名【这个零件本身】的那串连续文字（产品本体）。\n"
-    "    **只放 1-3 条**，必须是核心产品名，通常是标题开头那段。\n"
+    "【第三步：三档关键词（每一条都必须是标题里连续出现的原文）】\n"
+    "  - precise 精准词：定位【这个商品本身】的**核心搜索词**——买家会往搜索框里\n"
+    "    敲的那种短词。**2-4 条，每条 2-4 个单词，越短越准越好**。\n"
+    "    取法：找到标题里点名商品本体的那段，剥掉品牌、数量词、动词、\n"
+    "    修饰语和适配对象，只留核心名词短语。例如\n"
+    "    \"Crl Silicone Spatula Finishing Tool\" → \"Silicone Spatula\"；\n"
+    "    \"Hot Tub Drain Valves Cap\" → \"Drain Valves Cap\"。\n"
+    "    仍必须是标题里**连续出现**的原文（可以是某一段的子串），\n"
+    "    但禁止整段照抄——超过 4 个词的长片段一律放 main。\n"
     "    **以下三类一律不许放进精准档**，请放到 main 或 related：\n"
     "      a) 数量词起头：4 Pack / 12 Pack / 5 Piece ...\n"
     "      b) 动词起头：Fits ... / Secures ... / Replace ... / Compatible with ... / For ...\n"
     "      c) 纯品牌名：Hunter Douglas / Eclipse / Waterway / Fluval ...\n"
-    "  - main 主宽词：标题里它适配的主产品 / 品类 / 材质的连续片段（同类品一片）。\n"
-    "    **上面 a/b/c 三类里的品牌和主产品放这里**。2-4 条。\n"
+    "  - main 主宽词：标题里它适配的主产品 / 品类 / 材质的连续片段（同类品一片），\n"
+    "    以及被精准档剥出来的长片段。**上面 a/b/c 三类里的品牌和主产品放这里**。2-4 条。\n"
     "  - related 相关词：标题里其余买家会搜的连续片段（型号/数量/特征/适配范围）。\n"
     "    2-4 条。上面的数量词（4 Pack）和动词片段（Fits ...）放这里。\n\n"
 
@@ -90,19 +95,19 @@ _PROMPT_TEMPLATE = (
 
     "【示例1】百叶窗端盖（注意：Vinyl Repair Kit 照抄，绝不写成 Vinyl Shutter Repair Kit）\n"
     "标题：Plantation Shutter Tilt Bar End Caps for Hunter Douglas, 4 Pack Vinyl Repair Kit, Fits Breezeway Slider Bar, Secures Control Rods, Connector Replacement, Durable Plastic, DIY Hardware Set\n"
-    '输出：{{"translation":"亨特道格拉斯百叶窗倾斜杆端盖，4个装乙烯基维修套件，适配Breezeway滑动杆，固定控制杆，连接件替换，耐用塑料，DIY五金套装","product_type":"百叶窗倾斜杆端盖（配件）","precise":["Plantation Shutter Tilt Bar End Caps"],"main":["Vinyl Repair Kit","Breezeway Slider Bar","Hunter Douglas"],"related":["Connector Replacement","Secures Control Rods","4 Pack"],"kw_zh":{{"Plantation Shutter Tilt Bar End Caps":"百叶窗倾斜杆端盖","Vinyl Repair Kit":"乙烯基维修套件","Breezeway Slider Bar":"滑动杆","Hunter Douglas":"亨特道格拉斯百叶窗","Connector Replacement":"连接件替换","Secures Control Rods":"固定控制杆","4 Pack":"4件装"}}}}\n\n\n'
+    '输出：{{"translation":"亨特道格拉斯百叶窗倾斜杆端盖，4个装乙烯基维修套件，适配Breezeway滑动杆，固定控制杆，连接件替换，耐用塑料，DIY五金套装","product_type":"百叶窗倾斜杆端盖（配件）","precise":["Tilt Bar End Caps","Shutter Tilt Bar"],"main":["Plantation Shutter Tilt Bar End Caps","Vinyl Repair Kit","Breezeway Slider Bar","Hunter Douglas"],"related":["Connector Replacement","Secures Control Rods","4 Pack"],"kw_zh":{{"Tilt Bar End Caps":"倾斜杆端盖","Shutter Tilt Bar":"百叶窗倾斜杆","Plantation Shutter Tilt Bar End Caps":"百叶窗倾斜杆端盖","Vinyl Repair Kit":"乙烯基维修套件","Breezeway Slider Bar":"滑动杆","Hunter Douglas":"亨特道格拉斯百叶窗","Connector Replacement":"连接件替换","Secures Control Rods":"固定控制杆","4 Pack":"4件装"}}}}\n\n\n'
 
     "【示例2】过滤器喷嘴（商品是喷嘴，Fluval 是适配主产品品牌）\n"
     "标题：Replacement Output Nozzle for Fluval 07 Series External Aquarium Canister Filters Assembly for Fluval 107/207/307/407 Replacement Parts\n"
-    '输出：{{"translation":"富华07系列外置水族箱滤桶替换出水喷嘴组件，适用于富华107/207/307/407替换部件","product_type":"过滤器替换喷嘴（配件）","precise":["Replacement Output Nozzle"],"main":["External Aquarium Canister Filters","Fluval 07 Series"],"related":["Replacement Parts","Fluval 107/207/307/407"],"kw_zh":{{"Replacement Output Nozzle":"替换出水喷嘴","External Aquarium Canister Filters":"外置水族箱滤桶","Fluval 07 Series":"富华07系列","Replacement Parts":"替换配件","Fluval 107/207/307/407":"适用富华107/207/307/407"}}}}\n\n\n'
+    '输出：{{"translation":"富华07系列外置水族箱滤桶替换出水喷嘴组件，适用于富华107/207/307/407替换部件","product_type":"过滤器替换喷嘴（配件）","precise":["Output Nozzle"],"main":["Replacement Output Nozzle","External Aquarium Canister Filters","Fluval 07 Series"],"related":["Replacement Parts","Fluval 107/207/307/407"],"kw_zh":{{"Output Nozzle":"出水喷嘴","Replacement Output Nozzle":"替换出水喷嘴","External Aquarium Canister Filters":"外置水族箱滤桶","Fluval 07 Series":"富华07系列","Replacement Parts":"替换配件","Fluval 107/207/307/407":"适用富华107/207/307/407"}}}}\n\n\n'
 
     "【示例3】百叶窗连接件\n"
     "标题：Shutter Clips for Vinyl Shutter Repair Parts Connectors-Cufflinks,12 Pack Shutter Rear Tilt Bar Connectors Replacement for Blinds Hunter Douglas/Eclipse, Window Shutter Repair Kit(1558 Rear Connector)\n"
-    '输出：{{"translation":"百叶窗夹子，用于乙烯基百叶窗维修配件连接件-袖扣式，12件装百叶窗后倾斜杆连接件，替换亨特道格拉斯/伊克利普斯百叶窗，窗户百叶窗维修套件（1558后连接件）","product_type":"百叶窗后倾斜杆连接件（配件）","precise":["Shutter Rear Tilt Bar Connectors"],"main":["Vinyl Shutter Repair Parts","Window Shutter Repair Kit","Hunter Douglas/Eclipse"],"related":["Shutter Clips","12 Pack","1558 Rear Connector"],"kw_zh":{{"Shutter Rear Tilt Bar Connectors":"百叶窗后倾斜杆连接件","Vinyl Shutter Repair Parts":"乙烯基百叶窗维修配件","Window Shutter Repair Kit":"百叶窗维修套件","Hunter Douglas/Eclipse":"亨特道格拉斯/伊克利普斯百叶窗","Shutter Clips":"百叶窗夹子","12 Pack":"12件装","1558 Rear Connector":"1558后连接件"}}}}\n\n\n'
+    '输出：{{"translation":"百叶窗夹子，用于乙烯基百叶窗维修配件连接件-袖扣式，12件装百叶窗后倾斜杆连接件，替换亨特道格拉斯/伊克利普斯百叶窗，窗户百叶窗维修套件（1558后连接件）","product_type":"百叶窗后倾斜杆连接件（配件）","precise":["Tilt Bar Connectors","Shutter Clips"],"main":["Shutter Rear Tilt Bar Connectors","Vinyl Shutter Repair Parts","Window Shutter Repair Kit","Hunter Douglas/Eclipse"],"related":["12 Pack","1558 Rear Connector"],"kw_zh":{{"Tilt Bar Connectors":"倾斜杆连接件","Shutter Clips":"百叶窗夹子","Shutter Rear Tilt Bar Connectors":"百叶窗后倾斜杆连接件","Vinyl Shutter Repair Parts":"乙烯基百叶窗维修配件","Window Shutter Repair Kit":"百叶窗维修套件","Hunter Douglas/Eclipse":"亨特道格拉斯/伊克利普斯百叶窗","12 Pack":"12件装","1558 Rear Connector":"1558后连接件"}}}}\n\n\n'
 
     "【示例4】热水浴缸排水阀盖（商品是阀盖，Waterway 是适配主产品）\n"
     "标题：1.27in Hot Tub Drain Valves Cap Only fit for Waterway Pool and Spa Filters 602-9111 Black Drain Fill Valve Replace Waterway Drain Valve Replacement Parts\n"
-    '输出：{{"translation":"1.27英寸热水浴缸排水阀盖，仅适用于沃特威泳池和水疗过滤器602-9111，黑色排水填充阀，更换沃特威排水阀配件","product_type":"热水浴缸排水阀盖（配件）","precise":["Hot Tub Drain Valves Cap","Drain Valves Cap"],"main":["Waterway Pool and Spa Filters","Waterway Drain Valve"],"related":["Drain Fill Valve","Replacement Parts","602-9111"],"kw_zh":{{"Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Drain Valves Cap":"排水阀盖","Waterway Pool and Spa Filters":"沃特威泳池水疗过滤器","Waterway Drain Valve":"沃特威排水阀","Drain Fill Valve":"排水填充阀","Replacement Parts":"替换配件","602-9111":"型号 602-9111"}}}}\n\n\n'
+    '输出：{{"translation":"1.27英寸热水浴缸排水阀盖，仅适用于沃特威泳池和水疗过滤器602-9111，黑色排水填充阀，更换沃特威排水阀配件","product_type":"热水浴缸排水阀盖（配件）","precise":["Drain Valves Cap"],"main":["Hot Tub Drain Valves Cap","Waterway Pool and Spa Filters","Waterway Drain Valve"],"related":["Drain Fill Valve","Replacement Parts","602-9111"],"kw_zh":{{"Drain Valves Cap":"排水阀盖","Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Waterway Pool and Spa Filters":"沃特威泳池水疗过滤器","Waterway Drain Valve":"沃特威排水阀","Drain Fill Valve":"排水填充阀","Replacement Parts":"替换配件","602-9111":"型号 602-9111"}}}}\n\n\n'
 
     "现在处理这条标题：\n\n"
     "{title}\n\n"
@@ -142,7 +147,7 @@ class _LLMCache:
     def _key(model: str, title: str) -> str:
         # 缓存键带 prompt 版本号：prompt 改进后旧缓存自动失效（否则同一标题
         # 永远命中旧的偷懒译文，新 prompt 永远不生效）
-        return f"{model}::pv3::{_normalize(title)}"
+        return f"{model}::pv4::{_normalize(title)}"
 
     def get(self, model: str, title: str):
         k = self._key(model, title)
