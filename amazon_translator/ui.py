@@ -718,14 +718,28 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     # -------------------- 更新检查 --------------------
-    def _check_update(self):
-        """启动后后台查最新 release；有新版走 _job_q 提示。
-        私有仓（404）/ 无网络 / 超时都静默跳过，不打扰。"""
+    def _check_update(self, manual: bool = False):
+        """后台查最新 release；有新版走 _job_q 提示。
+
+        - 启动 2.5s 后自动查一次；此后每 30 分钟链式重查
+          （横幅只显示 10 分钟，用户错过了下一轮还会弹）
+        - manual=True（设置里的「检查更新」按钮）时，没新版也给明确反馈
+        失败（私有仓 404 / 无网络 / 超时）静默，不打扰。
+        """
         def worker():
-            latest = check_latest()
+            try:
+                latest = check_latest()
+            except Exception:
+                latest = None
             if latest:
                 self._job_q.put(("update_found", latest))
+            elif manual:
+                self._job_q.put(("update_none", None))
         threading.Thread(target=worker, daemon=True).start()
+        try:
+            self.root.after(30 * 60 * 1000, lambda: self._check_update(False))
+        except Exception:
+            pass
 
     def _start_update_download(self):
         """状态栏点击「有新版」：直接在软件里下载安装包，不用跳网页。
@@ -782,7 +796,7 @@ class App:
                 try: self.root.after_cancel(self._status_clear_after)
                 except Exception: pass
             self._status_clear_after = self.root.after(
-                60000, lambda: self._status_lbl.configure(text=""))
+                600000, lambda: self._status_lbl.configure(text=""))
         except Exception:
             pass
         self.log.info("发现新版本: v%s（当前 v%s）", latest, __version__)
@@ -909,7 +923,7 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title("设置")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("560x300")
+        dlg.geometry("560x330")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
@@ -959,6 +973,9 @@ class App:
               padx=12, pady=5).widget.pack(side="left", padx=(8, 0))
         Pill(src_row, "恢复默认", C_BORDER, C_TEXT,
               _FONTS.f["sub"], on_click=self._reset_update_source,
+              padx=12, pady=5).widget.pack(side="left", padx=(6, 0))
+        Pill(src_row, "检查更新", "#eef3ff", C_BRAND,
+              _FONTS.f["sub"], on_click=lambda: self._check_update(True),
               padx=12, pady=5).widget.pack(side="left", padx=(6, 0))
 
         self._settings_hint = tk.Label(
@@ -1531,6 +1548,13 @@ class App:
             self._submit_job("translate", title)
         elif kind == "update_found":
             self._show_update_banner(data)
+        elif kind == "update_none":
+            # 手动「检查更新」的明确反馈：优先写进设置框提示行
+            msg = f"已是最新版本 v{__version__}"
+            try:
+                self._settings_hint.configure(text=msg, fg=C_SUCCESS)
+            except Exception:
+                self._flash_status(msg)
         elif kind == "settings_hint":
             ok, msg = data
             try:
