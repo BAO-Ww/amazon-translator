@@ -266,7 +266,19 @@ def _resolve_asset_from_proxy(base: str, timeout: float) -> Optional[dict]:
         if not name:
             return None
         key = _access_key()
-        url = f"{base}/download?asset={requests.utils.quote(name)}"
+        # 用 platform+version 锁定版本，而不是 asset=文件名：
+        # /version 和 /download 之间若恰好发了新 release，旧 asset 名会 404
+        # （竞态窗口）。Worker 支持 download?platform=...&version=...，
+        # version 就取这次 /version 响应里的版本号 → 查和下必然同一个 release。
+        ver = str(data.get("version") or "").strip()
+        if not ver:
+            ver = str(data.get("tag") or "").strip().lstrip("v")
+        plat = "win" if os.name == "nt" else "mac"
+        if ver:
+            url = f"{base}/download?platform={plat}&version={requests.utils.quote(ver)}"
+        else:
+            # 极旧 Worker 不回 version 字段时退回旧协议
+            url = f"{base}/download?asset={requests.utils.quote(name)}"
         if key:
             url += f"&key={requests.utils.quote(key)}"
         return _asset_info(name, url, info.get("size"), info.get("digest"))

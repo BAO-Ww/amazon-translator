@@ -358,15 +358,19 @@ def test_resolve_asset_from_proxy_picks_platform(monkeypatch):
     }))
     # 两个平台分支都要覆盖：CI 里 Windows 和 macOS 都会跑这份单测，
     # 写成依赖 os.name 的断言会只在其中一种机器上失败（macOS 上就挂过一次）。
-    for plat, expect_name, expect_sha in (
-        ("nt", "AmazonTranslator-Setup-2.8.9.exe", "deadbeef"),
-        ("posix", "AmazonTranslator-macOS-v2.8.9.dmg", "cafebabe"),
+    for plat, expect_plat, expect_name, expect_sha in (
+        ("nt", "platform=win", "AmazonTranslator-Setup-2.8.9.exe", "deadbeef"),
+        ("posix", "platform=mac", "AmazonTranslator-macOS-v2.8.9.dmg", "cafebabe"),
     ):
         monkeypatch.setattr(updater.os, "name", plat)
         asset = updater._resolve_asset_from_proxy("https://proxy.example.com", 5.0)
         assert asset is not None, plat
-        assert "download?asset=" in asset["url"], plat
-        assert expect_name in asset["url"], (plat, asset["url"])
+        # 新协议：platform+version 锁定 release（消除查版本与下载之间发新版的竞态）
+        assert "download?" in asset["url"], plat
+        assert expect_plat in asset["url"], (plat, asset["url"])
+        assert "version=2.8.9" in asset["url"], (plat, asset["url"])
+        # 不允许再走 asset= 旧协议（旧协议在新 release 发布后会 404）
+        assert "asset=" not in asset["url"], (plat, asset["url"])
         assert asset["sha256"] == expect_sha, (plat, asset)
 
 

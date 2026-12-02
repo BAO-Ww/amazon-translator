@@ -14,10 +14,10 @@
 ; 版本号默认值；CI 用 /D 覆盖，平时本机直接编也会有一份完整可用的包。
 ; 唯一版本出处仍是 amazon_translator/__init__.py 的 __version__，这里只是编译期注入。
 #ifndef MyAppVer
-  #define MyAppVer "2.10.0"
+  #define MyAppVer "2.10.2"
 #endif
 #ifndef MyAppVerNum
-  #define MyAppVerNum "2.10.0.0"
+  #define MyAppVerNum "2.10.2.0"
 #endif
 
 #define AppName     "亚马逊翻译"

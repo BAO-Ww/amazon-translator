@@ -83,6 +83,7 @@ jobs:
           python -m PyInstaller --noconfirm --windowed --onefile \
             --name "AmazonTranslator" \
             --icon assets/icon.ico \
+            --add-data "assets;assets" \
             --hidden-import=tkinter \
             --hidden-import=requests \
             --hidden-import=certifi \

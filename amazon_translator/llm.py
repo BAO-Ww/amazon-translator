@@ -26,7 +26,7 @@ import threading
 import requests
 
 DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
-DEFAULT_MODEL = "glm-4-flash-250414"
+DEFAULT_MODEL = "glm-4.7-flash"
 
 _SYSTEM = (
     "你是亚马逊跨境电商选品专家，精通英文产品标题的中文翻译与三档精准关键词提炼。"
@@ -221,17 +221,17 @@ class LLMClient:
                 if attempt == 1:
                     time.sleep(1.0)
         if last_err is not None:
-            self._log(f"LLM 两次尝试均失败: {last_err}")
+            _log(f"LLM 两次尝试均失败: {last_err}")
             raise last_err
 
         translation, kws_by_tier, kw_zh = self._parse(content, title)
 
         if not translation:
-            self._log("LLM 未返回有效译文")
+            _log("LLM 未返回有效译文")
             raise LLMError("大模型未返回有效译文")
         total = sum(len(v) for v in kws_by_tier.values())
         if total == 0:
-            self._log("LLM 未返回有效关键词")
+            _log("LLM 未返回有效关键词")
             raise LLMError("大模型未返回有效关键词")
 
         _LLM_CACHE.put(self.model, title, {

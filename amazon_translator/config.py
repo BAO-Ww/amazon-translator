@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 
-# 内置默认 API key（智谱 GLM-4-Flash 永久免费额度）。
+# 内置默认 API key（智谱开放平台，配 GLM-4.7-Flash 当前免费档）。
 # 源码里**不再明文存放**（防仓库泄露 / exe 反编译提取）：
 #   - 构建时 GitHub Actions 用 secrets.LLM_API_KEY 注入到这一行，成品 exe 开箱即用；
 #   - 从源码直接跑（未注入）则为空 → 离线模式，用户可在 config.json 里自配 api_key。
