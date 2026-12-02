@@ -84,7 +84,9 @@ _PROMPT_TEMPLATE = (
     "  5. 三档不重复、不臆造、不跨词拼接。\n"
     "  6. **kw_zh 字段**：给三档每一条关键词配中文翻译，键=关键词英文原文，值=简短中文\n"
     "    （2-10 字，电商叫法）。品牌翻中文（如 \"Hunter Douglas\": \"亨特道格拉斯百叶窗\"），型号保留英文。\n"
-    "    必须覆盖三档所有关键词，一个都不能漏。\n\n"
+    "    必须覆盖三档所有关键词，一个都不能漏。\n"
+    "  7. **译文分段完整性**：标题按逗号/斜杠分成几段，译文就必须有几段——\n"
+    "    每段都要翻，不许合并、不许省略、不许只译开头几段。\n\n"
 
     "【示例1】百叶窗端盖（注意：Vinyl Repair Kit 照抄，绝不写成 Vinyl Shutter Repair Kit）\n"
     "标题：Plantation Shutter Tilt Bar End Caps for Hunter Douglas, 4 Pack Vinyl Repair Kit, Fits Breezeway Slider Bar, Secures Control Rods, Connector Replacement, Durable Plastic, DIY Hardware Set\n"
@@ -138,7 +140,9 @@ class _LLMCache:
 
     @staticmethod
     def _key(model: str, title: str) -> str:
-        return f"{model}::{_normalize(title)}"
+        # 缓存键带 prompt 版本号：prompt 改进后旧缓存自动失效（否则同一标题
+        # 永远命中旧的偷懒译文，新 prompt 永远不生效）
+        return f"{model}::pv3::{_normalize(title)}"
 
     def get(self, model: str, title: str):
         k = self._key(model, title)
@@ -246,6 +250,25 @@ class LLMClient:
             _log("LLM 未返回有效关键词")
             raise LLMError("大模型未返回有效关键词")
 
+        # 译文完整性自检：标题逗号/斜杠分段数 vs 译文分段数。
+        # 弱模型高峰期容易偷懒只译前两段；不合格就带返工提醒重试一次。
+        def _segs(s: str) -> int:
+            return len([x for x in re.split(r"[,，/／、]", s or "") if x.strip()])
+
+        t_seg, title_seg = _segs(translation), _segs(title)
+        if title_seg >= 3 and t_seg < title_seg - 1:
+            _log(f"译文疑似不完整（标题 {title_seg} 段 vs 译文 {t_seg} 段），返工重试")
+            try:
+                content2 = self._chat(title, extra_note=(
+                    f"\n\n【返工】你上次的译文只有 {t_seg} 段，而标题有 {title_seg} 段。"
+                    "重写：译文按标题的逗号/斜杠逐段完整翻译，一段不落，"
+                    "再输出完整 JSON（其余字段要求不变）。"))
+                tr2, kws2, zh2 = self._parse(content2, title)
+                if tr2 and _segs(tr2) >= t_seg:
+                    translation, kws_by_tier, kw_zh = tr2, kws2, zh2
+            except LLMError:
+                pass  # 返工失败就保留第一次结果，不阻塞主流程
+
         _LLM_CACHE.put(self.model, title, {
             "translation": translation, "kws": kws_by_tier, "kw_zh": kw_zh,
         })
@@ -283,8 +306,9 @@ class LLMClient:
             return False
 
     # ------------------------------------------------------------------
-    def _chat(self, title: str, model: str | None = None) -> str:
-        prompt = _PROMPT_TEMPLATE.format(title=title)
+    def _chat(self, title: str, model: str | None = None,
+              extra_note: str = "") -> str:
+        prompt = _PROMPT_TEMPLATE.format(title=title) + extra_note
         url = f"{self.base_url}/chat/completions"
         payload = {
             "model": model or self.model,
