@@ -509,6 +509,15 @@ class App:
         self._status_lbl.pack(side="right", padx=(0, 12))
         self._status_lbl.bind("<Button-1>", lambda e: self._start_update_download())
 
+        # 更新横幅：独立标签（不与 _flash_status 共享状态栏——
+        # 否则 ping 完成 / 复制完成等 flash 会把横幅顶掉，用户永远看不见）
+        self._update_lbl = tk.Label(
+            right, text="", bg=C_CARD, fg=C_BRAND_PR, font=_FONTS.f["sub"],
+            anchor="e", cursor="hand2",
+        )
+        self._update_lbl.pack(side="right", padx=(0, 10))
+        self._update_lbl.bind("<Button-1>", lambda e: self._start_update_download())
+
         # 翻译进度条（默认隐藏；翻译时显示并持续转圈，点击可取消当前翻译）
         # 自绘进度条：替代 ttk.Progressbar，避免 macOS aqua theme 下 indeterminate 模式的黑块渲染 bug
         self._progress = _ProgressBar(right, width=90, height=6)
@@ -754,7 +763,7 @@ class App:
             return
 
         self._update_downloading = True
-        self._status_lbl.configure(text="⏬ 正在下载新版本…", fg=C_BRAND_PR)
+        self._update_lbl.configure(text="⏬ 正在下载新版本…")
         self.log.info("开始下载新版本 v%s", self._update_available)
 
         def worker():
@@ -787,16 +796,15 @@ class App:
                 pass
 
     def _show_update_banner(self, latest: str):
-        """状态栏提示新版本（常驻 60s，点击即在软件内下载安装包）。"""
+        """独立横幅标签提示新版本（常驻不消失，点击即在软件内下载安装包）。
+
+        历史坑：横幅曾写在共享状态栏上，ping 完成 / 复制完成等 flash_status
+        会把它覆盖并 2.5s 后清空 → 用户永远看不到。独立标签根治。
+        """
         self._update_available = latest
         try:
-            self._status_lbl.configure(
-                text=f"🆕 新版本 v{latest} 可用，点击升级", fg=C_BRAND_PR)
-            if self._status_clear_after:
-                try: self.root.after_cancel(self._status_clear_after)
-                except Exception: pass
-            self._status_clear_after = self.root.after(
-                600000, lambda: self._status_lbl.configure(text=""))
+            self._update_lbl.configure(
+                text=f"🆕 新版本 v{latest} 可用，点击升级")
         except Exception:
             pass
         self.log.info("发现新版本: v%s（当前 v%s）", latest, __version__)
@@ -806,12 +814,11 @@ class App:
         try:
             if total > 0:
                 pct = min(100, int(got * 100 / total))
-                self._status_lbl.configure(
-                    text=f"⏬ 下载中 {pct}%（{got // 1048576} / {total // 1048576} MB）",
-                    fg=C_BRAND_PR)
+                self._update_lbl.configure(
+                    text=f"⏬ 下载中 {pct}%（{got // 1048576} / {total // 1048576} MB）")
             else:
-                self._status_lbl.configure(
-                    text=f"⏬ 下载中 {got // 1048576} MB", fg=C_BRAND_PR)
+                self._update_lbl.configure(
+                    text=f"⏬ 下载中 {got // 1048576} MB")
         except Exception:
             pass
 
@@ -821,6 +828,12 @@ class App:
         if not asset:
             self._flash_status("新版本下载失败，请检查网络或更新源配置", color="#c0392b")
             self.log.warning("新版本下载失败")
+            # 恢复横幅让用户可以再点一次
+            try:
+                self._update_lbl.configure(
+                    text=f"🆕 新版本 v{self._update_available} 可用，点击升级")
+            except Exception:
+                pass
             return
 
         path = str(asset.get("path") or "")
@@ -831,8 +844,7 @@ class App:
         mac_auto = asset.get("kind") == "dmg" and mac_auto_update_possible()
         if (asset.get("kind") == "installer" and is_installed_instance()) or mac_auto:
             try:
-                self._status_lbl.configure(
-                    text="⚙ 正在安装新版，软件即将关闭…", fg=C_BRAND_PR)
+                self._update_lbl.configure(text="⚙ 正在安装新版，软件即将关闭…")
             except Exception:
                 pass
             threading.Thread(
@@ -841,7 +853,7 @@ class App:
 
         # 便携版 / macOS dmg → 只能手动处理
         try:
-            self._status_lbl.configure(text="✅ 新版本已下载", fg=C_SUCCESS)
+            self._update_lbl.configure(text="✅ 新版本已下载，弹窗里有安装位置")
         except Exception:
             pass
         self._show_update_ready_dialog(asset)
