@@ -65,26 +65,30 @@ _PROMPT_TEMPLATE = (
 
     "【第三步：三档关键词（每一条都必须是标题里连续出现的原文）】\n"
     "  - precise 精准词：定位【这个商品本身】的**核心搜索词**——买家会往搜索框里\n"
-    "    敲的那种短词。**2-4 条，每条 2-4 个单词，越短越准越好**。\n"
+    "    敲的那种短词。**2-4 条，每条 1-4 个单词，越短越准越好**。\n"
     "    取法：找到标题里点名商品本体的那段，剥掉品牌、数量词、动词、\n"
-    "    修饰语和适配对象，只留核心名词短语。例如\n"
-    "    \"Crl Silicone Spatula Finishing Tool\" → \"Silicone Spatula\"；\n"
+    "    修饰语、颜色、材质和适配对象，只留核心名词短语。例如\n"
+    "    \"Crl Silicone Spatula Finishing Tool\" → \"Spatula\"（剥掉材质 Silicone\n"
+    "    和修饰 Finishing Tool 后只剩核心名词）；\n"
     "    \"Hot Tub Drain Valves Cap\" → \"Drain Valves Cap\"。\n"
     "    仍必须是标题里**连续出现**的原文（可以是某一段的子串），\n"
     "    但禁止整段照抄——超过 4 个词的长片段一律放 main。\n"
-    "    **以下三类一律不许放进精准档**，请放到 main 或 related：\n"
+    "    **以下五类一律不许放进精准档**，请放到 main 或 related：\n"
     "      a) 数量词起头：4 Pack / 12 Pack / 5 Piece ...\n"
     "      b) 动词起头：Fits ... / Secures ... / Replace ... / Compatible with ... / For ...\n"
     "      c) 纯品牌名：Hunter Douglas / Eclipse / Waterway / Fluval ...\n"
-    "  - main 主宽词：标题里它适配的主产品 / 品类 / 材质的连续片段（同类品一片），\n"
-    "    以及被精准档剥出来的长片段。**上面 a/b/c 三类里的品牌和主产品放这里**。2-4 条。\n"
+    "      d) 含颜色词：Black / White / Blue / Red / Gray / Silver / Clear / Beige ...\n"
+    "      e) 含材质词：Silicone / Vinyl / Stainless Steel / Plastic / Rubber /\n"
+    "         Aluminum / Brass / Nylon ...\n"
+    "  - main 主宽词：标题里它适配的主产品 / 品类 / 材质 / 颜色的连续片段，\n"
+    "    以及被精准档剥出来的长片段。**上面 a-e 里的品牌、材质、颜色片段放这里**。2-4 条。\n"
     "  - related 相关词：标题里其余买家会搜的连续片段（型号/数量/特征/适配范围）。\n"
     "    2-4 条。上面的数量词（4 Pack）和动词片段（Fits ...）放这里。\n\n"
 
     "【硬约束 — 必须遵守】\n"
     "  1. 翻译：每个字段都要翻译出来（尺寸/型号/颜色/品牌），不能丢。\n"
     "  2. **每一条关键词都必须是标题里的连续原文**——这是最高优先级，违反即作废。\n"
-    "  3. 精准档 = 商品本体对应的连续片段，不放适配主产品的品牌。\n"
+    "  3. 精准档 = 商品本体对应的连续片段，不放适配主产品的品牌，也不放颜色和材质词。\n"
     "  4. 精准档不能为空——每条标题一定至少有 1 段能定位这个品的原文。\n"
     "  5. 三档不重复、不臆造、不跨词拼接。\n"
     "  6. **kw_zh 字段**：给三档每一条关键词配中文翻译，键=关键词英文原文，值=简短中文\n"
@@ -147,7 +151,7 @@ class _LLMCache:
     def _key(model: str, title: str) -> str:
         # 缓存键带 prompt 版本号：prompt 改进后旧缓存自动失效（否则同一标题
         # 永远命中旧的偷懒译文，新 prompt 永远不生效）
-        return f"{model}::pv4::{_normalize(title)}"
+        return f"{model}::pv5::{_normalize(title)}"
 
     def get(self, model: str, title: str):
         k = self._key(model, title)

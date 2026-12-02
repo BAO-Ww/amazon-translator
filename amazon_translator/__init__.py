@@ -13,4 +13,4 @@ __all__ = ["Translator", "extract_keywords", "extract_keywords_display", "fetch_
 
 # 版本号唯一出处：UI 标题 / 自动更新比对 / CI 发版都以它为准。
 # 发版流程：改这里 → push → 打 tag（v{__version__}）触发构建，版本号不再手动同步多处。
-__version__ = "2.11.7"
+__version__ = "2.11.8"
