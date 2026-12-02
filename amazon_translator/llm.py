@@ -241,7 +241,14 @@ class LLMClient:
 
     # ------------------------------------------------------------------
     def ping(self) -> bool:
-        """轻量连通性测试（一次 max_tokens=1 的极小请求），成功 True / 失败 False。"""
+        """轻量连通性测试（一次 max_tokens=1 的极小请求），成功 True / 失败 False。
+
+        HTTP 200           → True
+        HTTP 429（1305 容量限流）→ True：认证已通过，只是模型忙；
+          glm-4.7-flash 高峰期常返 429，把探活判成"连接失败"是误报
+        HTTP 401/403       → False（key 无效）
+        网络异常 / 超时     → False
+        """
         url = f"{self.base_url}/chat/completions"
         payload = {
             "model": self.model,
@@ -254,8 +261,12 @@ class LLMClient:
             "Content-Type": "application/json",
         }
         try:
-            r = requests.post(url, json=payload, headers=headers, timeout=8)
-            return r.status_code == 200
+            r = requests.post(url, json=payload, headers=headers, timeout=15)
+            if r.status_code == 200:
+                return True
+            if r.status_code == 429:
+                return True   # 容量限流 ≠ 连接失败
+            return False
         except Exception:
             return False
 
@@ -275,12 +286,23 @@ class LLMClient:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        try:
-            r = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
-        except requests.RequestException as e:
-            raise LLMError(f"请求大模型失败: {e}") from e
+        last_err = ""
+        # glm-4.7-flash 高峰期会间歇性返回 429（1305 容量限流）：
+        # 带 1.5s/3s 退避重试 2 次，全部撞墙才把错误抛给上层（触发离线兜底）
+        for attempt in range(3):
+            try:
+                r = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
+            except requests.RequestException as e:
+                raise LLMError(f"请求大模型失败: {e}") from e
 
-        if r.status_code != 200:
+            if r.status_code == 200:
+                break
+            if r.status_code == 429:
+                last_err = f"HTTP 429: {r.text[:120]}"
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise LLMError(f"大模型繁忙（容量限流），已重试 3 次: {last_err}")
             raise LLMError(f"大模型返回 HTTP {r.status_code}: {r.text[:200]}")
 
         try:
