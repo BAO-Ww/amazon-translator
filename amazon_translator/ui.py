@@ -633,17 +633,9 @@ class App:
     # -------------------- 关键词区 --------------------
     def _build_keyword_section(self, parent):
         kw_root = tk.Frame(parent, bg=C_PAGE)
-        kw_root.pack(fill="x", padx=0, pady=(2, 4))
-
-        # 产品理解卡（AI 第零步"读懂产品"的可视化输出，首次出结果才显示）
-        self._und_card = tk.Frame(
-            kw_root, bg=C_UND_BG,
-            highlightthickness=1, highlightbackground=C_UND_ACC,
-            padx=10, pady=7,
-        )
+        kw_root.pack(fill="both", expand=True, padx=0, pady=(2, 4))
 
         head = tk.Frame(kw_root, bg=C_PAGE)
-        self._kw_head = head  # 产品理解卡插到它前面
         head.pack(fill="x", pady=(2, 4))
         tk.Label(head, text="产品关键词", bg=C_PAGE, fg=C_TEXT,
                  font=_FONTS.f["head"]).pack(side="left")
@@ -658,20 +650,38 @@ class App:
         self._copy_all_lbl.bind("<Enter>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND_PR))
         self._copy_all_lbl.bind("<Leave>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND))
 
-        # 四档：紧凑卡片（右列 470px 内），chips 由 _reflow_tier 流式换行
+        # 两列格子布局：铺满窗口宽度，每格注明"是什么"（v2.12.2）
+        self._kw_grid = tk.Frame(kw_root, bg=C_PAGE)
+        self._kw_grid.pack(fill="both", expand=True)
+        self._kw_grid.columnconfigure(0, weight=1, uniform="kwcol")
+        self._kw_grid.columnconfigure(1, weight=1, uniform="kwcol")
+        self._kw_grid.rowconfigure(1, weight=1)
+        self._kw_grid.rowconfigure(2, weight=1)
+
+        # 产品理解卡：横跨第一行整宽（AI 第零步"读懂产品"的可视化输出）
+        self._und_card = tk.Frame(
+            self._kw_grid, bg=C_UND_BG,
+            highlightthickness=1, highlightbackground=C_UND_ACC,
+            padx=10, pady=7,
+        )
+        self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        # 四档格子：2×2；标题 Pill 注明档名 + 灰字注明"是什么"
         self.kw_chips = {}
-        for tier, label, sub, bg, fg, acc in (
-            ("precise", "精准词",   "直接定位这个品",       C_TP_BG, C_TP_FG, "#1f6f3a"),
-            ("main",    "主宽词",   "同类品一片",           C_TM_BG, C_TM_FG, "#205494"),
-            ("related", "相关词",   "标题中其余搜索词",     C_TR_BG, C_TR_FG, "#a95518"),
-            ("similar", "同功能词", "读懂产品后的同类叫法", C_TS_BG, C_TS_FG, "#6b46b8"),
-        ):
+        for idx, (tier, label, sub, bg, fg, acc) in enumerate((
+            ("precise", "精准词",   "是什么：标题原文里直接定位这个产品的搜索词", C_TP_BG, C_TP_FG, "#1f6f3a"),
+            ("main",    "主宽词",   "是什么：同类品 / 品类 / 材质的宽泛词",       C_TM_BG, C_TM_FG, "#205494"),
+            ("related", "相关词",   "是什么：标题里其余搜索词（型号/数量/特征）", C_TR_BG, C_TR_FG, "#a95518"),
+            ("similar", "同功能词", "是什么：读懂产品后同类替代品的其它叫法",     C_TS_BG, C_TS_FG, "#6b46b8"),
+        )):
+            row, col = 1 + idx // 2, idx % 2
             tier_card = tk.Frame(
-                kw_root, bg=bg,
+                self._kw_grid, bg=bg,
                 highlightthickness=1, highlightbackground=C_BORDER,
                 padx=8, pady=6,
             )
-            tier_card.pack(fill="both", expand=True, pady=2)
+            tier_card.grid(row=row, column=col, sticky="nsew",
+                           padx=(0, 5) if col == 0 else (5, 0), pady=3)
 
             # 档内标题行：胶囊标签（acc 深底白字）+ 灰字说明
             head_row = tk.Frame(tier_card, bg=bg)
@@ -1251,7 +1261,7 @@ class App:
         alt = str(und.get("alt", "") or "").strip()
         if not (what or use or alt):
             try:
-                self._und_card.pack_forget()
+                self._und_card.grid_remove()
             except Exception:
                 pass
             return
@@ -1275,11 +1285,8 @@ class App:
                      font=_FONTS.f["sub"], width=7, anchor="w").pack(side="left")
             tk.Label(row, text=val, bg=C_UND_BG, fg=C_TEXT,
                      font=_FONTS.f["ui"], anchor="w", justify="left",
-                     wraplength=430).pack(side="left", fill="x", expand=True)
-        try:
-            self._und_card.pack(fill="x", pady=(0, 4), before=self._kw_head)
-        except Exception:
-            self._und_card.pack(fill="x", pady=(0, 4))
+                     wraplength=830).pack(side="left", fill="x", expand=True)
+        self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
     # -------------------- 关键词渲染 --------------------
     def _clear_keywords(self):
@@ -1292,7 +1299,7 @@ class App:
         self._tier_pills = {}
         # 新一轮查询开始：隐藏旧的产品理解卡
         try:
-            self._und_card.pack_forget()
+            self._und_card.grid_remove()
         except Exception:
             pass
 
