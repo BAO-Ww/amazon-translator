@@ -46,16 +46,22 @@ C_BRAND_HV    = "#4584e0"   # 主蓝悬停
 C_BRAND_PR    = "#1f55b3"   # 主蓝按下
 C_SUCCESS     = "#2e9e5b"   # 成功绿
 
-# 四档关键词配色：格子与胶囊统一白底，只用文字色 + 细边框区分档位（用户要求去底色）
+# 四档关键词配色：档位卡白底；关键词胶囊用档位浅色底 + 深色字（v2.12.6 胶囊加回）
 C_CARD_WHITE = "#ffffff"
-C_TP_FG = "#1f6f3a"   # 精准·绿
-C_TM_FG = "#205494"   # 主宽·蓝
-C_TR_FG = "#a95518"   # 相关·橙
-C_TS_FG = "#6b46b8"   # 同功能·紫
-# 兼容旧引用（布局/渲染里的 *_BG 统一指白底）
+C_TP_FG = "#1f6f3a"; C_TP_PILL = "#e2f0e8"   # 精准·绿
+C_TM_FG = "#205494"; C_TM_PILL = "#e4edf8"   # 主宽·蓝
+C_TR_FG = "#a95518"; C_TR_PILL = "#f9ecdc"   # 相关·橙
+C_TS_FG = "#6b46b8"; C_TS_PILL = "#edeaf8"   # 同功能·紫
+# 档位卡底色（白底，细边框区分格子）
 C_TP_BG = C_TM_BG = C_TR_BG = C_TS_BG = C_CARD_WHITE
-# 产品理解卡配色（同样去底色）
+# 胶囊底色按档位映射（_reflow_tier 用）
+_CHIP_PILL_BG = {
+    "precise": C_TP_PILL, "main": C_TM_PILL,
+    "related": C_TR_PILL, "similar": C_TS_PILL,
+}
+# 产品理解卡配色（白底）
 C_UND_BG = "#ffffff"; C_UND_ACC = "#2b6fd6"
+C_UND_W = 480  # 产品理解竖列固定宽（1720 宽窗口下理解列更宽大）
 
 # ===================== 自绘进度条 =====================
 class _ProgressBar(tk.Frame):
@@ -232,7 +238,7 @@ class Pill:
     _ALL: list = []   # 存活实例注册表（refresh_all 用）
 
     def __init__(self, parent, text, bg, fg, font, on_click=None,
-                 padx=14, pady=6, hover_bg=None):
+                 padx=14, pady=6, hover_bg=None, justify="center"):
         self.parent = parent
         self.text = text
         self.bg = bg
@@ -241,6 +247,7 @@ class Pill:
         self.on_click = on_click
         self.padx = padx
         self.pady = pady
+        self.justify = justify  # 多行文字对齐：center 居中 / left 左对齐（长文胶囊用）
         self.hover_bg = hover_bg or _darker(bg, 0.88)
         self._flashing = False
         try:
@@ -269,7 +276,7 @@ class Pill:
         cv.delete("all")
         cv.create_image(0, 0, image=self.img, anchor="nw")
         cv.create_text(self.w // 2, self.h // 2, text=self.text,
-                       fill=self.fg, font=self.font, justify="center")
+                       fill=self.fg, font=self.font, justify=self.justify)
 
     @classmethod
     def _get_img(cls, w, h, color):
@@ -296,7 +303,7 @@ class Pill:
             cv.delete("all")
             cv.create_image(0, 0, image=img, anchor="nw")
             cv.create_text(self.w // 2, self.h // 2, text=self.text,
-                           fill=self.fg, font=self.font, justify="center")
+                           fill=self.fg, font=self.font, justify=self.justify)
         except Exception:
             pass
 
@@ -431,8 +438,8 @@ class App:
     def _build_window(self):
         self.root.title(f"亚马逊翻译 · {APP_VERSION}")
         self.root.configure(bg=C_PAGE)
-        self.root.geometry("1280x840")
-        self.root.minsize(1040, 660)
+        self.root.geometry("1720x1100")
+        self.root.minsize(1200, 780)
 
         # 图标：Windows 用 .ico（iconbitmap），macOS 用 PNG（iconphoto，Dock 图标）
         if sys.platform == "darwin":
@@ -483,7 +490,7 @@ class App:
 
         # 右列：产品关键词三档（吃剩余宽度，越宽一行能放的胶囊越多）
         right = tk.Frame(main, bg=C_PAGE)
-        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        right.pack(side="left", fill="both", expand=True, padx=(18, 0))
 
         self._build_body(left)
         self._build_keyword_section(right)
@@ -654,24 +661,23 @@ class App:
         self._copy_all_lbl.bind("<Enter>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND_PR))
         self._copy_all_lbl.bind("<Leave>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND))
 
-        # 两列格子布局：铺满窗口宽度，每格注明"是什么"（v2.12.2）
-        self._kw_grid = tk.Frame(kw_root, bg=C_PAGE)
-        self._kw_grid.pack(fill="both", expand=True)
-        self._kw_grid.columnconfigure(0, weight=1, uniform="kwcol")
-        self._kw_grid.columnconfigure(1, weight=1, uniform="kwcol")
-        # 行高按内容自适应（不 weight 撑满），避免格子内部大片空白
-        self._kw_grid.rowconfigure(1, weight=0)
-        self._kw_grid.rowconfigure(2, weight=0)
+        # 左右分区：左=产品理解竖列（图片在顶、理解胶囊一路顺下来）
+        #          右=四档格子 2×2（v2.12.6 按用户红框改版）
+        content = tk.Frame(kw_root, bg=C_PAGE)
+        content.pack(fill="both", expand=True)
 
-        # 产品理解卡：横跨第一行整宽（AI 第零步"读懂产品"的可视化输出）
-        self._und_card = tk.Frame(
-            self._kw_grid, bg=C_UND_BG,
-            highlightthickness=1, highlightbackground=C_BORDER,
-            padx=10, pady=7,
-        )
-        self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        # ---- 左：产品理解竖列（固定宽，内部可滚动，保证内容显示全面）----
+        self._und_wrap = tk.Frame(content, bg=C_PAGE, width=C_UND_W)
+        self._und_wrap.pack(side="left", fill="y")
+        self._und_wrap.pack_propagate(False)
+        self._build_und_column(self._und_wrap)
 
-        # 四档格子：2×2；标题 Pill 注明档名 + 灰字注明"是什么"
+        # ---- 右：四档卡片单列竖排（每档吃满剩余宽度，关键词一行排开不乱折）----
+        self._kw_grid = tk.Frame(content, bg=C_PAGE)
+        self._kw_grid.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        self._kw_grid.columnconfigure(0, weight=1)
+
+        # 四档卡片：单列；标题 Pill 注明档名 + 灰字注明"是什么"
         self.kw_chips = {}
         for idx, (tier, label, sub, bg, fg, acc) in enumerate((
             ("precise", "精准词",   "是什么：标题原文里直接定位这个产品的搜索词", C_TP_BG, C_TP_FG, "#1f6f3a"),
@@ -679,14 +685,12 @@ class App:
             ("related", "相关词",   "是什么：标题里其余搜索词（型号/数量/特征）", C_TR_BG, C_TR_FG, "#a95518"),
             ("similar", "同功能词", "是什么：读懂产品后同类替代品的其它叫法",     C_TS_BG, C_TS_FG, "#6b46b8"),
         )):
-            row, col = 1 + idx // 2, idx % 2
             tier_card = tk.Frame(
                 self._kw_grid, bg=bg,
                 highlightthickness=1, highlightbackground=C_BORDER,
-                padx=8, pady=6,
+                padx=10, pady=6,
             )
-            tier_card.grid(row=row, column=col, sticky="nw",
-                           padx=(0, 5) if col == 0 else (5, 0), pady=3)
+            tier_card.grid(row=idx, column=0, sticky="ew", pady=(0, 10))
 
             # 档内标题行：胶囊标签（acc 深底白字）+ 灰字说明
             head_row = tk.Frame(tier_card, bg=bg)
@@ -705,6 +709,68 @@ class App:
             group_box.pack(fill="both", expand=True, pady=(5, 0))
             group_box.bind("<Configure>", lambda e: self._schedule_reflow())
             self.kw_chips[tier] = group_box
+
+    def _build_und_column(self, parent):
+        """产品理解竖列：灰底面板 + 可滚动内容区（图片在顶，字段各自成白色小卡隔开）。
+        内容可能超过列高（产品介绍全量显示），滚动条保证"显示全面"。"""
+        self._und_card = tk.Frame(
+            parent, bg=C_PAGE,
+            highlightthickness=1, highlightbackground=C_BORDER,
+            padx=8, pady=8,
+        )
+        self._und_card.pack(fill="both", expand=True)
+
+        self._und_canvas = tk.Canvas(self._und_card, bg=C_PAGE,
+                                     highlightthickness=0, bd=0)
+        und_sb = tk.Scrollbar(self._und_card, orient="vertical",
+                              command=self._und_canvas.yview, width=8, bd=0)
+        self._und_inner = tk.Frame(self._und_canvas, bg=C_PAGE)
+        self._und_canvas.create_window((0, 0), window=self._und_inner,
+                                       anchor="nw", tags="inner")
+        self._und_inner.bind(
+            "<Configure>",
+            lambda e: self._und_canvas.configure(
+                scrollregion=self._und_canvas.bbox("all")))
+        self._und_canvas.bind(
+            "<Configure>",
+            lambda e: self._und_canvas.itemconfigure("inner", width=e.width))
+
+        def _on_wheel(e):
+            try:
+                delta = -1 if e.delta > 0 else 1
+                self._und_canvas.yview_scroll(delta, "units")
+            except Exception:
+                pass
+        self._und_wheel = _on_wheel
+        self._und_canvas.bind("<MouseWheel>", _on_wheel)
+        self._und_inner.bind("<MouseWheel>", _on_wheel)
+
+        self._und_canvas.pack(side="left", fill="both", expand=True)
+        und_sb.pack(side="right", fill="y")
+        self._show_und_placeholder()
+
+    def _show_und_placeholder(self):
+        """理解列空态：占位提示。"""
+        for w in self._und_inner.winfo_children():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        tk.Label(self._und_inner, bg=C_PAGE, fg=C_PLACE,
+                 font=_FONTS.f["sub"], justify="center",
+                 text="粘贴标题或链接后\n这里显示 AI 读懂的产品信息\n（图片 / 用途 / 尺寸 / 建议）",
+                 ).pack(pady=(self._und_wrap.winfo_height() // 3 or 80, 0))
+
+    def _und_mini_card(self, parent):
+        """理解列内的小白卡：每个字段/图片/产品介绍独立一张，卡间灰缝隔开。"""
+        card = tk.Frame(parent, bg=C_CARD, highlightthickness=1,
+                        highlightbackground=C_BORDER, padx=8, pady=6)
+        card.pack(fill="x", pady=(0, 8))
+        try:
+            card.bind("<MouseWheel>", self._und_wheel, add="+")
+        except Exception:
+            pass
+        return card
 
     # -------------------- Footer --------------------
     def _build_footer(self):
@@ -1257,10 +1323,10 @@ class App:
         self._on_input_focus_out()
         self._flash_status("已清空")
 
-    # -------------------- 产品理解卡（全胶囊） --------------------
+    # -------------------- 产品理解卡（竖列：图片在顶，胶囊顺下来） --------------------
     def _render_understanding(self, und: dict, product_info: str = "",
                               image_url: str = "", dimensions: str = ""):
-        """全胶囊展示：产品理解 / 尺寸 / 产品介绍 / 首图（可点击复制图链或图片）。"""
+        """产品理解竖列：首图在顶 + 理解胶囊逐行顺下来（全量显示，不截断）。"""
         und = und or {}
         fields = {
             "what": str(und.get("what", "") or "").strip(),
@@ -1273,99 +1339,144 @@ class App:
         }
         pinfo = (product_info or "").strip()
         if not any(fields.values()) and not pinfo and not image_url:
-            try:
-                self._und_card.grid_remove()
-            except Exception:
-                pass
+            self._show_und_placeholder()
             return
-        for w in self._und_card.winfo_children():
+        for w in self._und_inner.winfo_children():
             try:
                 w.destroy()
             except Exception:
                 pass
 
-        # 布局：首图（左，固定 150px）+ 胶囊区（右，两栏铺满宽度）
-        body = tk.Frame(self._und_card, bg=C_UND_BG)
-        body.pack(fill="x")
-        img_col = tk.Frame(body, bg=C_UND_BG, width=150)
-        img_col.pack(side="left", fill="y", padx=(0, 12))
-        img_col.pack_propagate(False)
-        caps_col = tk.Frame(body, bg=C_UND_BG)
-        caps_col.pack(side="left", fill="both", expand=True)
-        caps_col.columnconfigure(0, weight=1, uniform="undcap")
-        caps_col.columnconfigure(1, weight=1, uniform="undcap")
-        cap_left = tk.Frame(caps_col, bg=C_UND_BG)
-        cap_left.grid(row=0, column=0, sticky="nw", padx=(0, 8))
-        cap_right = tk.Frame(caps_col, bg=C_UND_BG)
-        cap_right.grid(row=0, column=1, sticky="nw", padx=(8, 0))
+        body = self._und_inner
+        # 胶囊可用宽度：列宽 - 卡 padx - 小卡 padx - 余量；列宽未就绪时用固定值兜底
+        try:
+            inner_w = self._und_wrap.winfo_width() - 24 - 16
+        except Exception:
+            inner_w = 0
+        if inner_w < 200:
+            inner_w = C_UND_W - 40
 
-        # ---- 首图（点击复制图片链接 / 按钮复制图片本身）----
+        # ---- 首图（独立小卡；点击复制图片链接）----
         self._und_image_ref = None  # 防 GC
         self._und_image_url = (image_url or "").strip()
-        img_holder = tk.Frame(img_col, bg=C_UND_BG)
+        img_card = self._und_mini_card(body)
+        img_holder = tk.Frame(img_card, bg=C_CARD)
         img_holder.pack(fill="x")
         if self._und_image_url:
-            photo = self._load_web_image(self._und_image_url, size=(140, 140))
+            photo = self._load_web_image(self._und_image_url, size=(inner_w - 8, inner_w - 8))
             if photo:
                 self._und_image_ref = photo
-                lbl = tk.Label(img_holder, image=photo, bg=C_UND_BG, cursor="hand2")
+                lbl = tk.Label(img_holder, image=photo, bg=C_CARD, cursor="hand2")
                 lbl.pack()
                 lbl.bind("<Button-1>", lambda e: self._copy_und_image_url())
-                Pill(img_holder, "复制图链", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                     on_click=self._copy_und_image_url, padx=8, pady=2).widget.pack(pady=(3, 0))
-                # 图片本身复制到剪贴板（macOS/Windows 均可）
-                Pill(img_holder, "复制图片", C_SUCCESS, "#ffffff", _FONTS.f["sub"],
-                     on_click=self._copy_und_image, padx=8, pady=2).widget.pack(pady=(3, 0))
+                lbl.bind("<MouseWheel>", self._und_wheel, add="+")
             else:
-                tk.Label(img_holder, text="首图加载失败", bg=C_UND_BG, fg=C_SUB,
+                tk.Label(img_holder, text="首图加载失败", bg=C_CARD, fg=C_SUB,
                          font=_FONTS.f["sub"]).pack()
-                Pill(img_holder, "复制图链", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                     on_click=self._copy_und_image_url, padx=8, pady=2).widget.pack(pady=(3, 0))
         else:
-            tk.Label(img_holder, text="无首图", bg=C_UND_BG, fg=C_SUB,
+            tk.Label(img_holder, text="无首图", bg=C_CARD, fg=C_SUB,
                      font=_FONTS.f["sub"]).pack()
 
-        # ---- 胶囊区：理解字段 + 尺寸 + 产品介绍（两栏铺满）----
-        def add_caps(parent, label, text, bg, fg):
+        # 图下按钮行：复制图链 + 复制图片（居中一行，同在首图小卡里）
+        btn_row = tk.Frame(img_card, bg=C_CARD)
+        btn_row.pack(fill="x", pady=(5, 0))
+        if self._und_image_url:
+            btn_inner = tk.Frame(btn_row, bg=C_CARD)
+            btn_inner.pack()
+            Pill(btn_inner, "复制图链", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                 on_click=self._copy_und_image_url, padx=10, pady=3
+                 ).widget.pack(side="left", padx=(0, 6))
+            Pill(btn_inner, "复制图片", C_SUCCESS, "#ffffff", _FONTS.f["sub"],
+                 on_click=self._copy_und_image, padx=10, pady=3
+                 ).widget.pack(side="left")
+
+        # ---- 理解字段：每个字段独立小白卡（标签统一主蓝；内容纯文字深色、点击复制）----
+        def field_row(label, text, fg):
+            text = (text or "").strip()
             if not text:
                 return
-            row = tk.Frame(parent, bg=C_UND_BG)
-            row.pack(fill="x", pady=(3, 0))
-            head = Pill(row, label + "：", bg, "#ffffff", _FONTS.f["sub"], padx=8, pady=2)
-            head.widget.pack(side="left", padx=(0, 5))
-            pill = Pill(row, text, "#ffffff", fg, _FONTS.f["chip"],
-                        on_click=lambda p=text: self._copy_to_clipboard(p),
-                        padx=10, pady=4)
-            pill.widget.pack(side="left")
+            row = self._und_mini_card(body)
+            head = Pill(row, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"], padx=8, pady=2)
+            head.widget.pack(side="left", padx=(0, 8), anchor="n")
+            self._plain_text(row, text, wrap_px=inner_w - head.w - 8)
 
-        # 左栏：是什么 / 干什么用 / 尺寸 / 用在哪里
-        add_caps(cap_left, "是什么", fields["what"], C_UND_ACC, C_UND_ACC)
-        add_caps(cap_left, "干什么用", fields["use"], C_UND_ACC, C_UND_ACC)
-        add_caps(cap_left, "尺寸大小", fields["size"], "#a95518", "#a95518")
-        add_caps(cap_left, "用在哪里", fields["where"], C_UND_ACC, C_UND_ACC)
+        field_row("是什么", fields["what"], C_UND_ACC)
+        field_row("干什么用", fields["use"], C_UND_ACC)
+        field_row("尺寸大小", fields["size"], "#a95518")
         # 详情页原始尺寸（如 9 x 1 x 0.8 英寸）→ 自动换算成厘米
         if dimensions:
-            add_caps(cap_left, "详情页尺寸",
-                     self._dimensions_with_cm(dimensions), "#a95518", "#a95518")        # 右栏：还能用在 / 选品建议 / 替代品 / 产品介绍
-        add_caps(cap_right, "还能用在", fields["more"], C_UND_ACC, C_UND_ACC)
-        add_caps(cap_right, "选品建议", fields["advice"], C_SUCCESS, C_SUCCESS)
-        add_caps(cap_right, "替代品", fields["alt"], C_UND_ACC, C_UND_ACC)
+            field_row("详情页尺寸", self._dimensions_with_cm(dimensions), "#a95518")
+        field_row("用在哪里", fields["where"], C_UND_ACC)
+        field_row("还能用在", fields["more"], C_UND_ACC)
+        field_row("选品建议", fields["advice"], C_SUCCESS)
+        field_row("替代品", fields["alt"], C_UND_ACC)
 
-        # 产品介绍（卖家原文，右栏逐条胶囊，可复制；最多 4 条，每条截断 90 字）
+        # ---- 产品介绍：独立小卡，逐条纯文字（点击复制整条，全量显示）----
         if pinfo:
-            intro_row = tk.Frame(cap_right, bg=C_UND_BG)
-            intro_row.pack(fill="x", pady=(4, 0))
-            Pill(intro_row, "产品介绍：", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
-                 padx=8, pady=2).widget.pack(side="left", padx=(0, 5))
+            intro_card = self._und_mini_card(body)
+            head_row = tk.Frame(intro_card, bg=C_CARD)
+            head_row.pack(fill="x")
+            Pill(head_row, "产品介绍", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
+                 padx=8, pady=2).widget.pack(side="left", padx=(0, 8), anchor="n")
             lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
-            for ln in lines[:4]:
-                txt = ln if len(ln) <= 90 else ln[:90] + "…"
-                pill = Pill(intro_row, txt, "#ffffff", "#6b4fa0", _FONTS.f["chip"],
-                            on_click=lambda p=ln: self._copy_to_clipboard(p),
-                            padx=10, pady=4)
-                pill.widget.pack(side="left", padx=(0, 5), pady=2)
+            for ln in lines:
+                self._plain_text(intro_card, ln, wrap_px=inner_w - 16, pady=(4, 0))
 
-        self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        # 回到顶部（新一轮结果从图片开始看）
+        try:
+            self._und_canvas.yview_moveto(0)
+        except Exception:
+            pass
+
+    def _plain_text(self, parent, text, wrap_px=300, pady=(0, 0)):
+        """理解列内容纯文字（不用胶囊）：深色左对齐自动折行，点击复制整条。"""
+        lbl = tk.Label(parent, text=text, bg=C_CARD, fg=C_TEXT,
+                       font=_FONTS.f["chip"], justify="left",
+                       wraplength=max(80, int(wrap_px)), cursor="hand2")
+        lbl.pack(side="left", fill="x", expand=True, pady=pady)
+        lbl.bind("<Button-1>", lambda e: self._copy_to_clipboard(text))
+        try:
+            lbl.bind("<MouseWheel>", self._und_wheel, add="+")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _wrap_text_px(text, max_px, font):
+        """按字体实测像素宽贪心折行。
+        分词单元：数字/小数（2.02 不拆）、英文单词、CJK 单字；英文优先在空格断行。
+        单个词超宽时逐字硬拆，保证任何内容都完整显示（不裁边）。"""
+        max_px = max(80, int(max_px))
+        out = []
+        for para in (text or "").split("\n"):
+            para = para.strip()
+            if not para:
+                continue
+            tokens = re.findall(
+                r"[0-9]+(?:\.[0-9]+)?|[A-Za-z][A-Za-z'\-]*| |\S", para)
+            cur = ""
+            for tok in tokens:
+                cand = cur + tok
+                if cur and font.measure(cand) > max_px:
+                    sp = cur.rfind(" ")
+                    if sp > len(cur) // 2:
+                        out.append(cur[:sp].strip())
+                        cur = cur[sp + 1:] + tok
+                    else:
+                        out.append(cur.strip())
+                        cur = tok.lstrip()
+                    # 单元自己就超宽：逐字硬拆
+                    while font.measure(cur) > max_px and len(cur) > 1:
+                        # 找到能放下的最大前缀
+                        lo = 1
+                        while lo < len(cur) and font.measure(cur[:lo + 1]) <= max_px:
+                            lo += 1
+                        out.append(cur[:lo])
+                        cur = cur[lo:]
+                else:
+                    cur = cand
+            if cur.strip():
+                out.append(cur.strip())
+        return out or [""]
 
     @staticmethod
     def _dimensions_with_cm(text: str) -> str:
@@ -1454,9 +1565,9 @@ class App:
         self._all_keywords = []
         self._tier_chips = {}
         self._tier_pills = {}
-        # 新一轮查询开始：隐藏旧的产品理解卡
+        # 新一轮查询开始：理解列恢复占位提示
         try:
-            self._und_card.grid_remove()
+            self._show_und_placeholder()
         except Exception:
             pass
 
@@ -1514,6 +1625,8 @@ class App:
         不用 pack(in_=row) 重定向——实测该特性在 Windows 上 Canvas 渲染失效（空框根因）。"""
         box = self.kw_chips[tier]
         bg_tier = box.cget("bg")
+        # 关键词胶囊：档位浅色底 + 深色字（v2.12.6 胶囊加回）
+        pill_bg = _CHIP_PILL_BG.get(tier, "#ffffff")
         specs = self._tier_chips.get(tier, [])
         try:
             avail = box.winfo_width() - 14  # 扣 group_box padx(6*2)+边框
@@ -1530,10 +1643,15 @@ class App:
         if not specs:
             self._tier_pills[tier] = []
             return
+        # 关键词展示文字先按可用宽折行（长英文词组在胶囊内换行，不裁边、显示全面）
+        wrapped_specs = []
+        for display, fg, kw in specs:
+            d2 = "\n".join(self._wrap_text_px(display, avail - 28, _FONTS.f["chip"]))
+            wrapped_specs.append((d2, fg, kw))
         # 第一遍：建到 box（不 pack）只为测宽
         widths = []
-        for display, fg, kw in specs:
-            tmp = Pill(box, display, "#ffffff", fg, _FONTS.f["chip"], padx=12, pady=5)
+        for display, fg, kw in wrapped_specs:
+            tmp = Pill(box, display, pill_bg, fg, _FONTS.f["chip"], padx=12, pady=5)
             widths.append(tmp.w)
         for w in box.winfo_children():
             try:
@@ -1544,12 +1662,12 @@ class App:
         pills = []
         row = None
         x = 0
-        for (display, fg, kw), w in zip(specs, widths):
+        for (display, fg, kw), w in zip(wrapped_specs, widths):
             if row is None or (x > 0 and x + w > avail):
                 row = tk.Frame(box, bg=bg_tier)
                 row.pack(side="top", anchor="w")
                 x = 0
-            pill = Pill(row, display, "#ffffff", fg, _FONTS.f["chip"], padx=12, pady=5)
+            pill = Pill(row, display, pill_bg, fg, _FONTS.f["chip"], padx=12, pady=5)
             pill.on_click = lambda p=pill, k=kw: self._on_chip_click(p, k)
             pill.widget.pack(side="left", padx=(0, 6), pady=3)
             pills.append(pill)
