@@ -13,10 +13,11 @@ import sys
 import time
 import base64
 import queue
+import subprocess
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, font as tkfont
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 
 from .translator import Translator
 from .keywords import extract_keywords_tiered
@@ -1252,22 +1253,21 @@ class App:
         self._on_input_focus_out()
         self._flash_status("已清空")
 
-    # -------------------- 产品理解卡 --------------------
-    def _render_understanding(self, und: dict):
-        """显示 AI 读懂的产品：是什么 / 干什么用 / 用在哪里 / 还能用在哪 / 建议 / 替代品。
-
-        左右两栏排布（避免 6 行占满窗口），空则隐藏卡片。
-        """
+    # -------------------- 产品理解卡（全胶囊） --------------------
+    def _render_understanding(self, und: dict, product_info: str = "", image_url: str = ""):
+        """全胶囊展示：产品理解 / 尺寸 / 产品介绍 / 首图（可点击复制图链或图片）。"""
         und = und or {}
         fields = {
             "what": str(und.get("what", "") or "").strip(),
             "use": str(und.get("use", "") or "").strip(),
+            "size": str(und.get("size", "") or "").strip(),
             "where": str(und.get("where", "") or "").strip(),
             "more": str(und.get("more", "") or "").strip(),
             "advice": str(und.get("advice", "") or "").strip(),
             "alt": str(und.get("alt", "") or "").strip(),
         }
-        if not any(fields.values()):
+        pinfo = (product_info or "").strip()
+        if not any(fields.values()) and not pinfo and not image_url:
             try:
                 self._und_card.grid_remove()
             except Exception:
@@ -1279,35 +1279,145 @@ class App:
             except Exception:
                 pass
 
-        columns = tk.Frame(self._und_card, bg=C_UND_BG)
-        columns.pack(fill="x")
-        columns.columnconfigure(0, weight=1, uniform="undcol")
-        columns.columnconfigure(1, weight=1, uniform="undcol")
-        left_col = tk.Frame(columns, bg=C_UND_BG)
-        left_col.grid(row=0, column=0, sticky="nw", padx=(0, 10))
-        right_col = tk.Frame(columns, bg=C_UND_BG)
-        right_col.grid(row=0, column=1, sticky="nw", padx=(10, 0))
+        # 布局：首图（左，固定 150px）+ 胶囊区（右，弹性）
+        body = tk.Frame(self._und_card, bg=C_UND_BG)
+        body.pack(fill="x")
+        img_col = tk.Frame(body, bg=C_UND_BG, width=150)
+        img_col.pack(side="left", fill="y", padx=(0, 10))
+        img_col.pack_propagate(False)
+        caps_col = tk.Frame(body, bg=C_UND_BG)
+        caps_col.pack(side="left", fill="both", expand=True)
 
-        def add_row(parent, label, val, label_fg=C_UND_ACC):
-            if not val:
+        # ---- 首图（点击复制图片链接 / 按钮复制图片本身）----
+        self._und_image_ref = None  # 防 GC
+        self._und_image_url = (image_url or "").strip()
+        img_holder = tk.Frame(img_col, bg=C_UND_BG)
+        img_holder.pack(fill="x")
+        if self._und_image_url:
+            photo = self._load_web_image(self._und_image_url, size=(140, 140))
+            if photo:
+                self._und_image_ref = photo
+                lbl = tk.Label(img_holder, image=photo, bg=C_UND_BG, cursor="hand2")
+                lbl.pack()
+                lbl.bind("<Button-1>", lambda e: self._copy_und_image_url())
+                Pill(img_holder, "复制图链", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                     on_click=self._copy_und_image_url, padx=8, pady=2).widget.pack(pady=(3, 0))
+                # 图片本身复制到剪贴板（macOS/Windows 均可）
+                Pill(img_holder, "复制图片", C_SUCCESS, "#ffffff", _FONTS.f["sub"],
+                     on_click=self._copy_und_image, padx=8, pady=2).widget.pack(pady=(3, 0))
+            else:
+                tk.Label(img_holder, text="首图加载失败", bg=C_UND_BG, fg=C_SUB,
+                         font=_FONTS.f["sub"]).pack()
+                Pill(img_holder, "复制图链", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                     on_click=self._copy_und_image_url, padx=8, pady=2).widget.pack(pady=(3, 0))
+        else:
+            tk.Label(img_holder, text="无首图", bg=C_UND_BG, fg=C_SUB,
+                     font=_FONTS.f["sub"]).pack()
+
+        # ---- 胶囊区：理解字段 + 尺寸 + 产品介绍 ----
+        def add_caps(label, text, bg, fg, on_click_text=None):
+            if not text:
                 return
-            row = tk.Frame(parent, bg=C_UND_BG)
-            row.pack(fill="x", pady=(4, 0))
-            tk.Label(row, text=label, bg=C_UND_BG, fg=label_fg,
-                     font=_FONTS.f["sub"], width=8, anchor="w").pack(side="left")
-            tk.Label(row, text=val, bg=C_UND_BG, fg=C_TEXT,
-                     font=_FONTS.f["ui"], anchor="w", justify="left",
-                     wraplength=400).pack(side="left", fill="x", expand=True)
+            row = tk.Frame(caps_col, bg=C_UND_BG)
+            row.pack(fill="x", pady=(3, 0))
+            head = Pill(row, label + "：", bg, "#ffffff", _FONTS.f["sub"], padx=8, pady=2)
+            head.widget.pack(side="left", padx=(0, 5))
+            payload = on_click_text or text
+            pill = Pill(row, text, "#ffffff", fg, _FONTS.f["chip"],
+                        on_click=lambda p=payload: self._copy_to_clipboard(p),
+                        padx=10, pady=4)
+            pill.widget.pack(side="left")
 
-        # 左栏：产品本体 + 用途 + 用在哪里；右栏：延伸场景 + 建议 + 替代品
-        add_row(left_col, "是什么", fields["what"])
-        add_row(left_col, "干什么用", fields["use"])
-        add_row(left_col, "用在哪里", fields["where"])
-        add_row(right_col, "还能用在", fields["more"])
-        add_row(right_col, "选品建议", fields["advice"], label_fg=C_SUCCESS)
-        add_row(right_col, "替代品", fields["alt"])
+        add_caps("是什么", fields["what"], C_UND_ACC, C_UND_ACC)
+        add_caps("干什么用", fields["use"], C_UND_ACC, C_UND_ACC)
+        add_caps("尺寸大小", fields["size"], "#a95518", "#a95518")
+        add_caps("用在哪里", fields["where"], C_UND_ACC, C_UND_ACC)
+        add_caps("还能用在", fields["more"], C_UND_ACC, C_UND_ACC)
+        add_caps("选品建议", fields["advice"], C_SUCCESS, C_SUCCESS)
+        add_caps("替代品", fields["alt"], C_UND_ACC, C_UND_ACC)
+
+        # 产品介绍（卖家原文，逐条胶囊，可复制；最多 5 条，每条截断 120 字）
+        if pinfo:
+            intro_row = tk.Frame(caps_col, bg=C_UND_BG)
+            intro_row.pack(fill="x", pady=(4, 0))
+            Pill(intro_row, "产品介绍：", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
+                 padx=8, pady=2).widget.pack(side="left", padx=(0, 5))
+            lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
+            for ln in lines[:5]:
+                txt = ln if len(ln) <= 120 else ln[:120] + "…"
+                pill = Pill(intro_row, txt, "#ffffff", "#6b4fa0", _FONTS.f["chip"],
+                            on_click=lambda p=ln: self._copy_to_clipboard(p),
+                            padx=10, pady=4)
+                pill.widget.pack(side="left", padx=(0, 5), pady=2)
+                pill.widget.bind("<Configure>", lambda e: self._schedule_reflow())
 
         self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+    def _load_web_image(self, url: str, size=(140, 140)):
+        """下载首图并缩放为 PhotoImage（主线程调用，tk 图片对象需主线程创建）。"""
+        try:
+            import requests
+            r = requests.get(url, timeout=10, headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"})
+            if r.status_code != 200 or not r.content:
+                return None
+            im = Image.open(io.BytesIO(r.content)).convert("RGB")
+            im.thumbnail(size, Image.LANCZOS)
+            return ImageTk.PhotoImage(im)
+        except Exception as e:
+            self.log.warning(f"首图下载失败: {e}")
+            return None
+
+    def _copy_und_image_url(self):
+        url = getattr(self, "_und_image_url", "")
+        if not url:
+            self._flash_status("没有可复制的图片链接", color=C_SUB)
+            return
+        self._copy_to_clipboard(url)
+        self._flash_status("已复制首图链接")
+
+    def _copy_und_image(self):
+        """把首图图片本身放进剪贴板（PIL → PNG → 平台粘贴板）。"""
+        url = getattr(self, "_und_image_url", "")
+        if not url:
+            self._flash_status("没有可复制的图片", color=C_SUB)
+            return
+        try:
+            import requests
+            r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200 or not r.content:
+                raise RuntimeError("图片下载失败")
+            im = Image.open(io.BytesIO(r.content)).convert("RGBA")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            png = buf.getvalue()
+            if sys.platform == "darwin":
+                p = "/tmp/amazon_translator_img.png"
+                with open(p, "wb") as f:
+                    f.write(png)
+                subprocess.run(
+                    ["osascript", "-e",
+                     f'set the clipboard to (read (POSIX file "{p}") as «class PNGf» )'],
+                    capture_output=True, timeout=10,
+                )
+            elif os.name == "nt":
+                import win32clipboard
+                buf2 = io.BytesIO()
+                im.convert("RGB").save(buf2, format="BMP")
+                data = buf2.getvalue()[14:]
+                win32clipboard.OpenClipboard()
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
+                win32clipboard.CloseClipboard()
+            else:
+                self._copy_to_clipboard(url)
+                self._flash_status("本平台不支持图片复制，已复制链接")
+                return
+            self._flash_status("已复制首图图片")
+        except Exception as e:
+            self.log.warning(f"复制图片失败: {e}")
+            self._flash_status("图片复制失败，可点『复制图链』", color="#c0392b")
 
     # -------------------- 关键词渲染 --------------------
     def _clear_keywords(self):
@@ -1502,18 +1612,19 @@ class App:
         def worker():
             try:
                 if kind == "translate":
-                    # payload 兼容两种形态：纯标题字符串，或 (标题, 产品介绍) 元组
+                    # payload 兼容：纯标题字符串 / (标题, 产品介绍, 首图URL)
                     if isinstance(payload, tuple):
-                        title, pinfo = (payload + ("",))[:2]
+                        title, pinfo, img_url = (tuple(payload) + ("", "", ""))[:3]
                     else:
-                        title, pinfo = payload, ""
+                        title, pinfo, img_url = payload, "", ""
                     result, kws, kw_zh, und, engine = self._do_translate(title, pinfo)
-                    self._job_q.put(("done_translate", (seq, result, kws, kw_zh, und, payload, engine)))
+                    self._job_q.put(("done_translate", (
+                        seq, result, kws, kw_zh, und, (title, pinfo, img_url), engine)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
-                    # 链接 → 抓标题 + 产品介绍（五点描述/描述），介绍喂给大模型读懂产品
-                    title, pinfo = fetch_product(payload)
-                    self._job_q.put(("done_fetch", (seq, title, pinfo)))
+                    # 链接 → 抓标题 + 产品介绍 + 首图 URL
+                    title, pinfo, img_url = fetch_product(payload)
+                    self._job_q.put(("done_fetch", (seq, title, pinfo, img_url)))
                     # fetch 成功故意不 put idle：由 done_fetch 处理器启动 translate，translate 完成才统一 idle
             except Exception as e:
                 self.log.warning("job[%s#%d] 异常: %s: %s", kind, seq, type(e).__name__, e)
@@ -1634,18 +1745,20 @@ class App:
                     else:
                         self._submit_job("translate", text)
         elif kind == "done_translate":
-            result, kws, kw_zh, und, _src, engine = data
+            result, kws, kw_zh, und, src_payload, engine = data
             self._set_output(result)
             # 顺序重要：_render_keywords 内部会 _clear_keywords（隐藏旧理解卡），
             # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
             self._render_keywords(kws, engine, kw_zh)
-            self._render_understanding(und)
+            payload = src_payload if isinstance(src_payload, tuple) else (str(src_payload), "", "")
+            title, pinfo, img_url = (tuple(payload) + ("", "", ""))[:3]
+            self._render_understanding(und, product_info=pinfo, image_url=str(img_url or ""))
             self._flash_status(f"完成 · {engine}")
         elif kind == "done_fetch":
-            # data 是解包后的 (title, pinfo) —— 取字符串本身，别把元组塞进 Text
-            # （曾渲染成 "{'Shutter End Caps'}"，翻译请求也收到元组）
+            # data 是解包后的 (title, pinfo, img_url) —— 取字符串本身，别把元组塞进 Text
             title = str(data[0]) if data else ""
             pinfo = str(data[1]) if len(data) > 1 else ""
+            img_url = str(data[2]) if len(data) > 2 else ""
             self.input_text.delete("1.0", "end")
             self.input_text._placeholder_on = False
             self.input_text.insert("1.0", title)
@@ -1653,7 +1766,7 @@ class App:
             self._auto_last = title
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
-            self._submit_job("translate", (title, pinfo))
+            self._submit_job("translate", (title, pinfo, img_url))
         elif kind == "update_found":
             self._show_update_banner(data)
         elif kind == "update_none":

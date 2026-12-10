@@ -12,6 +12,7 @@ v2.12.0：新增 fetch_product —— 粘贴链接时把产品介绍一并抓回
 """
 from __future__ import annotations
 import re
+import json
 import requests
 from bs4 import BeautifulSoup
 
@@ -122,10 +123,47 @@ _INFO_NOISE_RE = re.compile(
 _INFO_MAX_CHARS = 1200  # 喂给大模型的介绍上限（免费模型上下文有限，取最前面的要点）
 
 
-def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str]:
-    """抓产品标题 + 产品介绍（五点描述 + 产品描述），返回 (title, info)。
+def _extract_image(soup) -> str:
+    """抓主图 URL：优先 og:image / productImage 的 data-old-hires → hiRes → src。"""
+    try:
+        img = soup.select_one("#landingImage")
+        if img:
+            for attr in ("data-old-hires", "data-a-dynamic-image", "src"):
+                v = img.get(attr)
+                if not v:
+                    continue
+                if attr == "data-a-dynamic-image":
+                    try:
+                        v = json.loads(v)
+                        v = next(iter(v)) if isinstance(v, dict) and v else ""
+                    except Exception:
+                        continue
+                if isinstance(v, str) and v.startswith("http"):
+                    return v.split()[0]
+    except Exception:
+        pass
+    try:
+        og = soup.find("meta", attrs={"property": "og:image"})
+        if og and og.get("content", "").startswith("http"):
+            return og["content"]
+    except Exception:
+        pass
+    try:
+        img = soup.select_one("#imgBlkFront")
+        if img:
+            for attr in ("data-old-hires", "src"):
+                v = img.get(attr)
+                if isinstance(v, str) and v.startswith("http"):
+                    return v
+    except Exception:
+        pass
+    return ""
 
-    info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回 ("", "")
+
+def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, str]:
+    """抓产品标题 + 介绍 + 首图 URL，返回 (title, info, image_url)。
+
+    info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回 ("", "", "")
     ——标题照样能翻，只是模型少一份参考材料。
     """
     soup = _fetch_page(url_or_asin, timeout)
@@ -134,6 +172,7 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str]:
         raise RuntimeError(
             "Amazon 页面未识别到产品标题（可能被反爬拦截），建议手动粘贴原标题"
         )
+    image_url = _extract_image(soup)
 
     parts: list[str] = []
 
@@ -161,10 +200,10 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str]:
     info = "\n".join(parts)
     if len(info) > _INFO_MAX_CHARS:
         info = info[:_INFO_MAX_CHARS] + "…"
-    return title, info
+    return title, info, image_url
 
 
 def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
     """只抓标题（兼容旧调用）。"""
-    title, _ = fetch_product(url_or_asin, timeout)
+    title, _, _ = fetch_product(url_or_asin, timeout)
     return title
