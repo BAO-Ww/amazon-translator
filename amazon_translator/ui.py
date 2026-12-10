@@ -427,8 +427,8 @@ class App:
     def _build_window(self):
         self.root.title(f"亚马逊翻译 · {APP_VERSION}")
         self.root.configure(bg=C_PAGE)
-        self.root.geometry("1080x640")
-        self.root.minsize(920, 540)
+        self.root.geometry("1280x840")
+        self.root.minsize(1040, 660)
 
         # 图标：Windows 用 .ico（iconbitmap），macOS 用 PNG（iconphoto，Dock 图标）
         if sys.platform == "darwin":
@@ -1608,8 +1608,10 @@ class App:
         elif kind == "done_translate":
             result, kws, kw_zh, und, _src, engine = data
             self._set_output(result)
-            self._render_understanding(und)
+            # 顺序重要：_render_keywords 内部会 _clear_keywords（隐藏旧理解卡），
+            # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
             self._render_keywords(kws, engine, kw_zh)
+            self._render_understanding(und)
             self._flash_status(f"完成 · {engine}")
         elif kind == "done_fetch":
             # data 是解包后的 (title, pinfo) —— 取字符串本身，别把元组塞进 Text
