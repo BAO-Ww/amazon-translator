@@ -1254,12 +1254,20 @@ class App:
 
     # -------------------- 产品理解卡 --------------------
     def _render_understanding(self, und: dict):
-        """显示 AI 读懂的产品：是什么 / 干什么用 / 替代品。空则隐藏卡片。"""
+        """显示 AI 读懂的产品：是什么 / 干什么用 / 用在哪里 / 还能用在哪 / 建议 / 替代品。
+
+        左右两栏排布（避免 6 行占满窗口），空则隐藏卡片。
+        """
         und = und or {}
-        what = str(und.get("what", "") or "").strip()
-        use = str(und.get("use", "") or "").strip()
-        alt = str(und.get("alt", "") or "").strip()
-        if not (what or use or alt):
+        fields = {
+            "what": str(und.get("what", "") or "").strip(),
+            "use": str(und.get("use", "") or "").strip(),
+            "where": str(und.get("where", "") or "").strip(),
+            "more": str(und.get("more", "") or "").strip(),
+            "advice": str(und.get("advice", "") or "").strip(),
+            "alt": str(und.get("alt", "") or "").strip(),
+        }
+        if not any(fields.values()):
             try:
                 self._und_card.grid_remove()
             except Exception:
@@ -1270,22 +1278,35 @@ class App:
                 w.destroy()
             except Exception:
                 pass
-        head = tk.Frame(self._und_card, bg=C_UND_BG)
-        head.pack(fill="x")
-        Pill(head, "产品理解", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-             padx=12, pady=2).widget.pack(side="left")
-        tk.Label(head, text="· AI 读懂了这个产品", bg=C_UND_BG, fg=C_SUB,
-                 font=_FONTS.f["sub"]).pack(side="left", padx=(8, 0))
-        for label, val in (("是什么", what), ("干什么用", use), ("替代品", alt)):
+
+        columns = tk.Frame(self._und_card, bg=C_UND_BG)
+        columns.pack(fill="x")
+        columns.columnconfigure(0, weight=1, uniform="undcol")
+        columns.columnconfigure(1, weight=1, uniform="undcol")
+        left_col = tk.Frame(columns, bg=C_UND_BG)
+        left_col.grid(row=0, column=0, sticky="nw", padx=(0, 10))
+        right_col = tk.Frame(columns, bg=C_UND_BG)
+        right_col.grid(row=0, column=1, sticky="nw", padx=(10, 0))
+
+        def add_row(parent, label, val, label_fg=C_UND_ACC):
             if not val:
-                continue
-            row = tk.Frame(self._und_card, bg=C_UND_BG)
+                return
+            row = tk.Frame(parent, bg=C_UND_BG)
             row.pack(fill="x", pady=(4, 0))
-            tk.Label(row, text=label, bg=C_UND_BG, fg=C_UND_ACC,
-                     font=_FONTS.f["sub"], width=7, anchor="w").pack(side="left")
+            tk.Label(row, text=label, bg=C_UND_BG, fg=label_fg,
+                     font=_FONTS.f["sub"], width=8, anchor="w").pack(side="left")
             tk.Label(row, text=val, bg=C_UND_BG, fg=C_TEXT,
                      font=_FONTS.f["ui"], anchor="w", justify="left",
-                     wraplength=830).pack(side="left", fill="x", expand=True)
+                     wraplength=400).pack(side="left", fill="x", expand=True)
+
+        # 左栏：产品本体 + 用途 + 用在哪里；右栏：延伸场景 + 建议 + 替代品
+        add_row(left_col, "是什么", fields["what"])
+        add_row(left_col, "干什么用", fields["use"])
+        add_row(left_col, "用在哪里", fields["where"])
+        add_row(right_col, "还能用在", fields["more"])
+        add_row(right_col, "选品建议", fields["advice"], label_fg=C_SUCCESS)
+        add_row(right_col, "替代品", fields["alt"])
+
         self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
     # -------------------- 关键词渲染 --------------------
