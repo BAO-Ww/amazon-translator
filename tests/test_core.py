@@ -46,23 +46,40 @@ def test_extract_json_garbage_raises():
 
 
 def test_parse_dedup_and_kwzh():
-    """_parse：跨档去重 + kw_zh 只保留留下的关键词。"""
+    """_parse：跨档去重 + kw_zh 只保留留下的关键词 + understanding/similar 透传。"""
     c = LLMClient.__new__(LLMClient)  # 不走 __init__（避免要求 api_key）
     content = ('{"translation": "译文", "product_type": "配件", '
                '"precise": ["Tilt Bar End Caps", "Tilt Bar End Caps"], '
                '"main": ["Tilt Bar End Caps", "Vinyl Repair Kit"], '
                '"related": ["4 Pack"], '
+               '"similar": ["Shutter Repair Kit", "4 Pack"], '
+               '"understanding": {"what": "百叶窗端盖", "use": "固定倾斜杆", "alt": "杆夹、杆帽"}, '
                '"kw_zh": {"Tilt Bar End Caps": "倾斜杆端盖", '
                '"Vinyl Repair Kit": "乙烯基维修套件", "4 Pack": "4件装", '
                '"Ghost Kw": "幽灵词"}}')
-    translation, kws, kw_zh = c._parse(content, "any title")
+    translation, kws, kw_zh, und = c._parse(content, "any title")
     assert translation == "译文"
     # 跨档去重：Tilt Bar End Caps 只出现在 precise 一次
     assert kws["precise"].count("Tilt Bar End Caps") == 1
     assert "Tilt Bar End Caps" not in kws["main"]
+    # similar 是同功能联想档，允许与其它档去重（4 Pack 已在 related）
+    assert kws["similar"] == ["Shutter Repair Kit"]
+    # 产品理解透传
+    assert und["what"] == "百叶窗端盖"
+    assert und["use"] == "固定倾斜杆"
+    assert und["alt"] == "杆夹、杆帽"
     # 幽灵词不在结果里，kw_zh 不含它
     assert "Ghost Kw" not in kw_zh
     assert kw_zh["4 Pack"] == "4件装"
+
+
+def test_parse_understanding_missing_is_tolerant():
+    """模型没输出 understanding 时不炸；product_type 兜底 what。"""
+    c = LLMClient.__new__(LLMClient)
+    content = '{"translation": "译", "product_type": "端盖（配件）", "precise": ["End Caps"]}'
+    translation, kws, kw_zh, und = c._parse(content, "any title")
+    assert und.get("what") == "端盖（配件）"
+    assert kws["similar"] == []
 
 
 # ---------------- 版本比较 ----------------

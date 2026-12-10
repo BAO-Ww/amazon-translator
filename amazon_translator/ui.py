@@ -20,7 +20,7 @@ from PIL import Image, ImageDraw
 
 from .translator import Translator
 from .keywords import extract_keywords_tiered
-from .amazon_scraper import fetch_title, extract_asin
+from .amazon_scraper import fetch_product, extract_asin
 from .llm import LLMClient
 from . import config as app_config
 from . import __version__
@@ -45,10 +45,13 @@ C_BRAND_HV    = "#4584e0"   # 主蓝悬停
 C_BRAND_PR    = "#1f55b3"   # 主蓝按下
 C_SUCCESS     = "#2e9e5b"   # 成功绿
 
-# 三档关键词配色
+# 四档关键词配色
 C_TP_BG = "#e3f3e7"; C_TP_FG = "#1f6f3a"   # 精准·绿
 C_TM_BG = "#e3edf8"; C_TM_FG = "#205494"   # 主宽·蓝
 C_TR_BG = "#fdedda"; C_TR_FG = "#a95518"   # 相关·橙
+C_TS_BG = "#efe7fb"; C_TS_FG = "#6b46b8"   # 同功能·紫
+# 产品理解卡配色
+C_UND_BG = "#f3f6fb"; C_UND_ACC = "#2b6fd6"
 
 # ===================== 自绘进度条 =====================
 class _ProgressBar(tk.Frame):
@@ -632,7 +635,15 @@ class App:
         kw_root = tk.Frame(parent, bg=C_PAGE)
         kw_root.pack(fill="x", padx=0, pady=(2, 4))
 
+        # 产品理解卡（AI 第零步"读懂产品"的可视化输出，首次出结果才显示）
+        self._und_card = tk.Frame(
+            kw_root, bg=C_UND_BG,
+            highlightthickness=1, highlightbackground=C_UND_ACC,
+            padx=10, pady=7,
+        )
+
         head = tk.Frame(kw_root, bg=C_PAGE)
+        self._kw_head = head  # 产品理解卡插到它前面
         head.pack(fill="x", pady=(2, 4))
         tk.Label(head, text="产品关键词", bg=C_PAGE, fg=C_TEXT,
                  font=_FONTS.f["head"]).pack(side="left")
@@ -647,12 +658,13 @@ class App:
         self._copy_all_lbl.bind("<Enter>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND_PR))
         self._copy_all_lbl.bind("<Leave>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND))
 
-        # 三档：紧凑卡片（右列 470px 内），chips 由 _reflow_tier 流式换行
+        # 四档：紧凑卡片（右列 470px 内），chips 由 _reflow_tier 流式换行
         self.kw_chips = {}
         for tier, label, sub, bg, fg, acc in (
-            ("precise", "精准词", "直接定位这个品",  C_TP_BG, C_TP_FG, "#1f6f3a"),
-            ("main",    "主宽词", "同类品一片",       C_TM_BG, C_TM_FG, "#205494"),
-            ("related", "相关词", "标题中其余搜索词", C_TR_BG, C_TR_FG, "#a95518"),
+            ("precise", "精准词",   "直接定位这个品",       C_TP_BG, C_TP_FG, "#1f6f3a"),
+            ("main",    "主宽词",   "同类品一片",           C_TM_BG, C_TM_FG, "#205494"),
+            ("related", "相关词",   "标题中其余搜索词",     C_TR_BG, C_TR_FG, "#a95518"),
+            ("similar", "同功能词", "读懂产品后的同类叫法", C_TS_BG, C_TS_FG, "#6b46b8"),
         ):
             tier_card = tk.Frame(
                 kw_root, bg=bg,
@@ -1230,6 +1242,45 @@ class App:
         self._on_input_focus_out()
         self._flash_status("已清空")
 
+    # -------------------- 产品理解卡 --------------------
+    def _render_understanding(self, und: dict):
+        """显示 AI 读懂的产品：是什么 / 干什么用 / 替代品。空则隐藏卡片。"""
+        und = und or {}
+        what = str(und.get("what", "") or "").strip()
+        use = str(und.get("use", "") or "").strip()
+        alt = str(und.get("alt", "") or "").strip()
+        if not (what or use or alt):
+            try:
+                self._und_card.pack_forget()
+            except Exception:
+                pass
+            return
+        for w in self._und_card.winfo_children():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        head = tk.Frame(self._und_card, bg=C_UND_BG)
+        head.pack(fill="x")
+        Pill(head, "产品理解", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+             padx=12, pady=2).widget.pack(side="left")
+        tk.Label(head, text="· AI 读懂了这个产品", bg=C_UND_BG, fg=C_SUB,
+                 font=_FONTS.f["sub"]).pack(side="left", padx=(8, 0))
+        for label, val in (("是什么", what), ("干什么用", use), ("替代品", alt)):
+            if not val:
+                continue
+            row = tk.Frame(self._und_card, bg=C_UND_BG)
+            row.pack(fill="x", pady=(4, 0))
+            tk.Label(row, text=label, bg=C_UND_BG, fg=C_UND_ACC,
+                     font=_FONTS.f["sub"], width=7, anchor="w").pack(side="left")
+            tk.Label(row, text=val, bg=C_UND_BG, fg=C_TEXT,
+                     font=_FONTS.f["ui"], anchor="w", justify="left",
+                     wraplength=430).pack(side="left", fill="x", expand=True)
+        try:
+            self._und_card.pack(fill="x", pady=(0, 4), before=self._kw_head)
+        except Exception:
+            self._und_card.pack(fill="x", pady=(0, 4))
+
     # -------------------- 关键词渲染 --------------------
     def _clear_keywords(self):
         for box in self.kw_chips.values():
@@ -1239,6 +1290,11 @@ class App:
         self._all_keywords = []
         self._tier_chips = {}
         self._tier_pills = {}
+        # 新一轮查询开始：隐藏旧的产品理解卡
+        try:
+            self._und_card.pack_forget()
+        except Exception:
+            pass
 
     def _render_keywords(self, kws_by_tier: dict, engine: str = "", kw_zh: dict | None = None):
         self._clear_keywords()
@@ -1261,12 +1317,14 @@ class App:
         self._all_keywords = []
         tier_bg = {
             "precise": C_TP_BG, "main": C_TM_BG, "related": C_TR_BG,
+            "similar": C_TS_BG,
         }
         tier_fg = {
             "precise": C_TP_FG, "main": C_TM_FG, "related": C_TR_FG,
+            "similar": C_TS_FG,
         }
         for tier, kws in kws_by_tier.items():
-            fg = tier_fg[tier]
+            fg = tier_fg.get(tier, C_TEXT)
             # 只收集规格（display/fg/原文），胶囊由 _reflow_tier 两遍法重建到行容器
             specs = []
             for kw in kws:
@@ -1416,12 +1474,18 @@ class App:
         def worker():
             try:
                 if kind == "translate":
-                    result, kws, kw_zh, engine = self._do_translate(payload)
-                    self._job_q.put(("done_translate", (seq, result, kws, kw_zh, payload, engine)))
+                    # payload 兼容两种形态：纯标题字符串，或 (标题, 产品介绍) 元组
+                    if isinstance(payload, tuple):
+                        title, pinfo = (payload + ("",))[:2]
+                    else:
+                        title, pinfo = payload, ""
+                    result, kws, kw_zh, und, engine = self._do_translate(title, pinfo)
+                    self._job_q.put(("done_translate", (seq, result, kws, kw_zh, und, payload, engine)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
-                    title = fetch_title(payload)
-                    self._job_q.put(("done_fetch", (seq, title)))
+                    # 链接 → 抓标题 + 产品介绍（五点描述/描述），介绍喂给大模型读懂产品
+                    title, pinfo = fetch_product(payload)
+                    self._job_q.put(("done_fetch", (seq, title, pinfo)))
                     # fetch 成功故意不 put idle：由 done_fetch 处理器启动 translate，translate 完成才统一 idle
             except Exception as e:
                 self.log.warning("job[%s#%d] 异常: %s: %s", kind, seq, type(e).__name__, e)
@@ -1445,13 +1509,13 @@ class App:
             pass
         self._flash_status("已取消", color=C_SUB)
 
-    def _do_translate(self, title: str):
+    def _do_translate(self, title: str, product_info: str = ""):
         client = self.llm_client
         if client:
             try:
-                translation, kws, kw_zh = client.translate_and_keywords(title)
+                translation, kws, kw_zh, und = client.translate_and_keywords(title, product_info)
                 if translation and any(kws.values()):
-                    return translation, kws, kw_zh, "llm"
+                    return translation, kws, kw_zh, und, "llm"
                 # LLM 返回空，明确告诉用户走了离线（不是静默）
                 return self._fallback_with_flag(title, "llm_empty")
             except Exception as e:
@@ -1459,7 +1523,7 @@ class App:
                 return self._fallback_with_flag(title, f"llm_error: {str(e)[:80]}")
         result = self.translator.translate(title)
         kws, kw_zh = self._offline_keywords_with_zh(title)
-        return result, kws, kw_zh, "no_api_key"
+        return result, kws, kw_zh, {}, "no_api_key"
 
     def _offline_keywords_with_zh(self, title: str):
         """离线词典关键词 + 中文对照。
@@ -1487,7 +1551,7 @@ class App:
         """LLM 失败时返回离线结果，并把失败原因塞进 engine 标记，UI 会显示出来。"""
         result = self.translator.translate(title)
         kws, kw_zh = self._offline_keywords_with_zh(title)
-        return result, kws, kw_zh, reason
+        return result, kws, kw_zh, {}, reason
 
     def _poll_jobs(self):
         try:
@@ -1542,14 +1606,16 @@ class App:
                     else:
                         self._submit_job("translate", text)
         elif kind == "done_translate":
-            result, kws, kw_zh, _src, engine = data
+            result, kws, kw_zh, und, _src, engine = data
             self._set_output(result)
+            self._render_understanding(und)
             self._render_keywords(kws, engine, kw_zh)
             self._flash_status(f"完成 · {engine}")
         elif kind == "done_fetch":
-            # data 是解包后的 (title,) —— 取字符串本身，别把元组塞进 Text
+            # data 是解包后的 (title, pinfo) —— 取字符串本身，别把元组塞进 Text
             # （曾渲染成 "{'Shutter End Caps'}"，翻译请求也收到元组）
             title = str(data[0]) if data else ""
+            pinfo = str(data[1]) if len(data) > 1 else ""
             self.input_text.delete("1.0", "end")
             self.input_text._placeholder_on = False
             self.input_text.insert("1.0", title)
@@ -1557,7 +1623,7 @@ class App:
             self._auto_last = title
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
-            self._submit_job("translate", title)
+            self._submit_job("translate", (title, pinfo))
         elif kind == "update_found":
             self._show_update_banner(data)
         elif kind == "update_none":

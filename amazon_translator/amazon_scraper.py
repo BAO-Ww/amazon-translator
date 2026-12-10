@@ -1,10 +1,14 @@
 """
-亚马逊商品标题抓取。
+亚马逊商品信息抓取。
 输入：完整 Amazon URL 或裸 10 位 ASIN。
-输出：纯产品标题字符串。
+输出：产品标题 + 产品介绍（五点描述/feature bullets + 产品描述）。
 
 亚马逊对裸 GET 反爬较严，这里用真实浏览器 UA + 完整请求头模拟一次请求；
 失败时抛明确异常，由 UI 层翻译为中文提示，引导用户手动粘贴。
+
+v2.12.0：新增 fetch_product —— 粘贴链接时把产品介绍一并抓回来，
+让大模型先"读懂这个产品是什么、干什么用"，再翻译和找关键词
+（同功能词/替代品叫法只有读懂产品才找得准）。
 """
 from __future__ import annotations
 import re
@@ -64,7 +68,8 @@ def extract_asin(url_or_asin: str) -> str:
     return ""
 
 
-def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
+def _fetch_page(url_or_asin: str, timeout: float = 10.0):
+    """抓产品详情页 HTML（BeautifulSoup 对象）。标题识别 + 反爬检测共用。"""
     asin = extract_asin(url_or_asin)
     if not asin:
         raise ValueError("无法识别 ASIN，请检查链接格式或直接粘贴标题")
@@ -82,8 +87,11 @@ def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
             f"Amazon 返回 HTTP {r.status_code}（可能被反爬拦截），建议手动粘贴标题"
         )
 
-    soup = BeautifulSoup(r.text, "lxml")
+    return BeautifulSoup(r.text, "lxml")
 
+
+def _extract_title(soup) -> str:
+    """从页面里识别产品标题（三层兜底 + 反爬假标题识别）。"""
     el = soup.select_one("#productTitle")
     title = el.get_text(strip=True) if el else ""
 
@@ -102,9 +110,61 @@ def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
         if re.match(r"^Amazon\.com(\s*[\.\-:].*)?$", title, re.I) or "spend less" in title.lower():
             title = ""
 
+    return title
+
+
+# 介绍文本里常见的噪声片段（不是产品内容，别喂给大模型）
+_INFO_NOISE_RE = re.compile(
+    r"(see more|show less|see less|share\s*v?\w*|add to (cart|list)|"
+    r"report an issue|translated by)",
+    re.I,
+)
+_INFO_MAX_CHARS = 1200  # 喂给大模型的介绍上限（免费模型上下文有限，取最前面的要点）
+
+
+def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str]:
+    """抓产品标题 + 产品介绍（五点描述 + 产品描述），返回 (title, info)。
+
+    info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回 ("", "")
+    ——标题照样能翻，只是模型少一份参考材料。
+    """
+    soup = _fetch_page(url_or_asin, timeout)
+    title = _extract_title(soup)
     if not title:
         raise RuntimeError(
             "Amazon 页面未识别到产品标题（可能被反爬拦截），建议手动粘贴原标题"
         )
 
+    parts: list[str] = []
+
+    # ① 五点描述（feature bullets）——卖家自己写的"这是什么/干什么用/什么特点"
+    try:
+        bullets = soup.select("#feature-bullets li")
+        for li in bullets:
+            txt = li.get_text(" ", strip=True)
+            if not txt or len(txt) < 5 or _INFO_NOISE_RE.search(txt):
+                continue
+            parts.append("· " + txt)
+    except Exception:
+        pass
+
+    # ② 产品描述（长文案，兜底）
+    if not parts:
+        try:
+            desc = soup.select_one("#productDescription")
+            txt = desc.get_text(" ", strip=True) if desc else ""
+            if txt and len(txt) >= 20 and not _INFO_NOISE_RE.search(txt):
+                parts.append(txt)
+        except Exception:
+            pass
+
+    info = "\n".join(parts)
+    if len(info) > _INFO_MAX_CHARS:
+        info = info[:_INFO_MAX_CHARS] + "…"
+    return title, info
+
+
+def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
+    """只抓标题（兼容旧调用）。"""
+    title, _ = fetch_product(url_or_asin, timeout)
     return title
