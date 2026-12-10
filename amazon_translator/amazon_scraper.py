@@ -12,30 +12,50 @@ v2.12.0：新增 fetch_product —— 粘贴链接时把产品介绍一并抓回
 """
 from __future__ import annotations
 import re
+import time
 import json
 import requests
 from bs4 import BeautifulSoup
 
-UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/126.0.0.0 Safari/537.36"
-)
+# 真人浏览器指纹：UA 池（桌面 Chrome / Edge / 移动 Safari），同一次会话内固定一个
+_UA_POOL = [
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+     '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"', '"Windows"'),
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+     "Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+     '"Chromium";v="130", "Not_A Brand";v="24", "Microsoft Edge";v="130"', '"Windows"'),
+    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+     '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"', '"macOS"'),
+]
+_UA_IDX = 0  # 进程内固定用同一个指纹（真人不会每次访问换浏览器）
 
-_HEADERS = {
-    "User-Agent": UA,
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,*/*;q=0.8"
-    ),
-    "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7",
-    "Accept-Encoding": "gzip, deflate",
-    "Upgrade-Insecure-Requests": "1",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-}
+
+def _build_headers() -> dict:
+    """完整 Chrome 指纹头：sec-ch-ua / sec-fetch-* 一应俱全，看起来就是浏览器。"""
+    ua, ch_ua, platform = _UA_POOL[_UA_IDX % len(_UA_POOL)]
+    return {
+        "User-Agent": ua,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,image/apng,*/*;q=0.8,"
+            "application/signed-exchange;v=b3;q=0.7"
+        ),
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Upgrade-Insecure-Requests": "1",
+        "sec-ch-ua": ch_ua,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": platform,
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
+    }
+
+_HEADERS = _build_headers()
 
 # /dp/{ASIN}  /gp/product/{ASIN}  /product/{ASIN}  ?asin={ASIN}
 # 顺序很重要，避免 "/" 误吞
@@ -69,26 +89,75 @@ def extract_asin(url_or_asin: str) -> str:
     return ""
 
 
+_SESSION = None          # 进程级单会话：cookie 复用（真人行为：先逛首页再进详情页）
+_SESSION_WARMED = False
+
+
+def _get_session() -> requests.Session:
+    """单例会话 + 一次性的 cookie 预热（只做一次，不打第二遍）。"""
+    global _SESSION, _SESSION_WARMED, _UA_IDX
+    if _SESSION is None:
+        _SESSION = requests.Session()
+        _SESSION.headers.update(_build_headers())
+    if not _SESSION_WARMED:
+        _SESSION_WARMED = True
+        try:
+            m = re.search(r"(?:www\.|smile\.)?amazon\.([a-z]{2,3}(?:\.[a-z]{2})?)",
+                          url_or_asin_global, re.I)
+            tld = m.group(1).lower() if m else "com"
+            _SESSION.get(f"https://www.amazon.{tld}/", timeout=timeout_global,
+                         allow_redirects=True)
+        except Exception:
+            pass  # 预热失败不阻塞主流程
+    return _SESSION
+
+
+url_or_asin_global = ""
+timeout_global = 10.0
+
+
+def _looks_like_bot_page(text: str, status: int) -> bool:
+    """识别反爬拦截页（Robot check / Continue shopping），命中就不硬刚。"""
+    if status in (202, 429, 503):
+        return True
+    if len(text) < 20000:  # 真实商品页都是几十 KB 起
+        return True
+    low = text.lower()
+    return ("captcha" in low or "api-services-support@amazon.com" in low)
+
+
 def _fetch_page(url_or_asin: str, timeout: float = 10.0):
-    """抓产品详情页 HTML（BeautifulSoup 对象）。标题识别 + 反爬检测共用。"""
+    """抓产品详情页 HTML（BeautifulSoup 对象, 原始 html）。
+
+    铁律：不硬刚——同一会话最多两次请求（间隔 2.5 秒），第二次仍被拦截就
+    抛出明确异常让用户稍后重试或手动粘贴标题，绝不反复爬。
+    """
+    global url_or_asin_global, timeout_global
+    url_or_asin_global = url_or_asin
+    timeout_global = timeout
+
     asin = extract_asin(url_or_asin)
     if not asin:
         raise ValueError("无法识别 ASIN，请检查链接格式或直接粘贴标题")
-    # 保留原链接站点（US/UK/DE/FR/JP/CA...），裸 ASIN 默认美国站
     m = re.search(r"(?:www\.|smile\.)?amazon\.([a-z]{2,3}(?:\.[a-z]{2})?)", url_or_asin, re.I)
     tld = m.group(1).lower() if m else "com"
     target = f"https://www.amazon.{tld}/dp/{asin}"
-    try:
-        r = requests.get(target, headers=_HEADERS, timeout=timeout)
-    except requests.RequestException as e:
-        raise RuntimeError(f"网络请求失败: {e}") from e
 
-    if r.status_code != 200:
-        raise RuntimeError(
-            f"Amazon 返回 HTTP {r.status_code}（可能被反爬拦截），建议手动粘贴标题"
-        )
-
-    return BeautifulSoup(r.text, "lxml"), r.text
+    sess = _get_session()
+    last_err = ""
+    for attempt in range(2):  # 铁律：最多两次，绝不循环硬爬
+        try:
+            r = sess.get(target, timeout=timeout)
+        except requests.RequestException as e:
+            raise RuntimeError(f"网络请求失败: {e}") from e
+        if not _looks_like_bot_page(r.text, r.status_code):
+            return BeautifulSoup(r.text, "lxml"), r.text
+        last_err = f"HTTP {r.status_code}" if r.status_code != 200 else "反爬拦截页"
+        if attempt == 0:
+            time.sleep(2.5)  # 礼貌间隔：像人一样停一下，只再来一次
+    raise RuntimeError(
+        f"Amazon 反爬拦截（{last_err}），请等几分钟后重试，或手动粘贴产品标题"
+    )
 
 
 def _extract_title(soup) -> str:
@@ -212,13 +281,6 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
             "Amazon 页面未识别到产品标题（可能被反爬拦截），建议手动粘贴原标题"
         )
     image_url = _extract_image(soup, html)
-    if not image_url:
-        # 铁律兜底：首图必取——换移动端 UA 重抓一次页面再提一遍
-        try:
-            soup2, html2 = _fetch_page(url_or_asin, timeout)
-            image_url = _extract_image(soup2, html2)
-        except Exception:
-            image_url = ""
     dimensions = _extract_dimensions(soup)
 
     parts: list[str] = []
