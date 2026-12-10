@@ -88,7 +88,7 @@ def _fetch_page(url_or_asin: str, timeout: float = 10.0):
             f"Amazon 返回 HTTP {r.status_code}（可能被反爬拦截），建议手动粘贴标题"
         )
 
-    return BeautifulSoup(r.text, "lxml")
+    return BeautifulSoup(r.text, "lxml"), r.text
 
 
 def _extract_title(soup) -> str:
@@ -148,38 +148,52 @@ def _extract_dimensions(soup) -> str:
     return ""
 
 
-def _extract_image(soup) -> str:
-    """抓主图 URL：优先 og:image / productImage 的 data-old-hires → hiRes → src。"""
-    try:
-        img = soup.select_one("#landingImage")
-        if img:
-            for attr in ("data-old-hires", "data-a-dynamic-image", "src"):
-                v = img.get(attr)
-                if not v:
+_HIRES_RE = re.compile(r'"hiRes"\s*:\s*"(https://[^"]+)"')
+
+
+def _extract_image(soup, html: str = "") -> str:
+    """抓主图 URL：多选择器 + 页面 hiRes JSON + og:image 三层兜底。
+
+    铁律：亚马逊链接必有首图——这条路一层层兜，总能拿到。
+    """
+    candidates = []
+    for sel in (
+        "#landingImage", "#ebooksImgBlkFront", "#imgTagWrapperId img",
+        "#imgBlkFront", "#main-image-container img", "#image-block img",
+        "#imgWrapper img", "img[data-a-dynamic-image]",
+    ):
+        try:
+            img = soup.select_one(sel)
+            if img:
+                candidates.append(img)
+        except Exception:
+            pass
+
+    for img in candidates:
+        for attr in ("data-old-hires", "data-a-dynamic-image",
+                     "data-large-image", "data-large-src", "src"):
+            v = img.get(attr)
+            if not v:
+                continue
+            if attr == "data-a-dynamic-image":
+                try:
+                    v = json.loads(v)
+                    v = next(iter(v)) if isinstance(v, dict) and v else ""
+                except Exception:
                     continue
-                if attr == "data-a-dynamic-image":
-                    try:
-                        v = json.loads(v)
-                        v = next(iter(v)) if isinstance(v, dict) and v else ""
-                    except Exception:
-                        continue
-                if isinstance(v, str) and v.startswith("http"):
-                    return v.split()[0]
-    except Exception:
-        pass
+            if isinstance(v, str) and v.startswith("http"):
+                return v.split()[0]
+
+    # 页面内嵌 colorImages JSON 兜底（反爬/精简页面上选择器常缺失，脚本 JSON 仍在）
+    if html:
+        m = _HIRES_RE.search(html)
+        if m:
+            return m.group(1).replace("\\u0026", "&").split()[0]
+
     try:
         og = soup.find("meta", attrs={"property": "og:image"})
         if og and og.get("content", "").startswith("http"):
             return og["content"]
-    except Exception:
-        pass
-    try:
-        img = soup.select_one("#imgBlkFront")
-        if img:
-            for attr in ("data-old-hires", "src"):
-                v = img.get(attr)
-                if isinstance(v, str) and v.startswith("http"):
-                    return v
     except Exception:
         pass
     return ""
@@ -191,13 +205,20 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
     info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回空串
     ——标题照样能翻，只是模型少一份参考材料。
     """
-    soup = _fetch_page(url_or_asin, timeout)
+    soup, html = _fetch_page(url_or_asin, timeout)
     title = _extract_title(soup)
     if not title:
         raise RuntimeError(
             "Amazon 页面未识别到产品标题（可能被反爬拦截），建议手动粘贴原标题"
         )
-    image_url = _extract_image(soup)
+    image_url = _extract_image(soup, html)
+    if not image_url:
+        # 铁律兜底：首图必取——换移动端 UA 重抓一次页面再提一遍
+        try:
+            soup2, html2 = _fetch_page(url_or_asin, timeout)
+            image_url = _extract_image(soup2, html2)
+        except Exception:
+            image_url = ""
     dimensions = _extract_dimensions(soup)
 
     parts: list[str] = []

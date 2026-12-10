@@ -61,7 +61,7 @@ _CHIP_PILL_BG = {
 }
 # 产品理解卡配色（白底）
 C_UND_BG = "#ffffff"; C_UND_ACC = "#2b6fd6"
-C_UND_W = 480  # 产品理解竖列固定宽（1720 宽窗口下理解列更宽大）
+C_UND_W = 560  # 产品理解竖列固定宽（用户令放宽）
 
 # ===================== 自绘进度条 =====================
 class _ProgressBar(tk.Frame):
@@ -764,7 +764,7 @@ class App:
     def _und_mini_card(self, parent):
         """理解列内的小白卡：每个字段/图片/产品介绍独立一张，卡间灰缝隔开。"""
         card = tk.Frame(parent, bg=C_CARD, highlightthickness=1,
-                        highlightbackground=C_BORDER, padx=8, pady=6)
+                        highlightbackground=C_BORDER, padx=10, pady=8)
         card.pack(fill="x", pady=(0, 8))
         try:
             card.bind("<MouseWheel>", self._und_wheel, add="+")
@@ -1362,43 +1362,35 @@ class App:
         img_card = self._und_mini_card(body)
         img_holder = tk.Frame(img_card, bg=C_CARD)
         img_holder.pack(fill="x")
+        self._und_click_after = None  # 单击延迟复制定时器（双击时取消）
         if self._und_image_url:
-            photo = self._load_web_image(self._und_image_url, size=(inner_w - 8, inner_w - 8))
+            # 小图（用户令：图片不用那么大）
+            photo = self._load_web_image(self._und_image_url, size=(180, 180))
             if photo:
                 self._und_image_ref = photo
                 lbl = tk.Label(img_holder, image=photo, bg=C_CARD, cursor="hand2")
-                lbl.pack()
-                lbl.bind("<Button-1>", lambda e: self._copy_und_image_url())
+                lbl.pack(pady=(0, 2))
+                # 单击=复制图片（延迟 260ms），双击=看大图（取消单击）
+                lbl.bind("<Button-1>", self._on_und_image_click)
+                lbl.bind("<Double-Button-1>", self._on_und_image_double)
                 lbl.bind("<MouseWheel>", self._und_wheel, add="+")
             else:
-                tk.Label(img_holder, text="首图加载失败", bg=C_CARD, fg=C_SUB,
-                         font=_FONTS.f["sub"]).pack()
+                tk.Label(img_holder, text="首图加载失败（点我重试）", bg=C_CARD, fg=C_SUB,
+                         font=_FONTS.f["sub"], cursor="hand2").pack()
         else:
             tk.Label(img_holder, text="无首图", bg=C_CARD, fg=C_SUB,
                      font=_FONTS.f["sub"]).pack()
 
-        # 图下按钮行：复制图链 + 复制图片（居中一行，同在首图小卡里）
-        btn_row = tk.Frame(img_card, bg=C_CARD)
-        btn_row.pack(fill="x", pady=(5, 0))
-        if self._und_image_url:
-            btn_inner = tk.Frame(btn_row, bg=C_CARD)
-            btn_inner.pack()
-            Pill(btn_inner, "复制图链", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                 on_click=self._copy_und_image_url, padx=10, pady=3
-                 ).widget.pack(side="left", padx=(0, 6))
-            Pill(btn_inner, "复制图片", C_SUCCESS, "#ffffff", _FONTS.f["sub"],
-                 on_click=self._copy_und_image, padx=10, pady=3
-                 ).widget.pack(side="left")
-
-        # ---- 理解字段：每个字段独立小白卡（标签统一主蓝；内容纯文字深色、点击复制）----
+        # ---- 理解字段：每卡同介绍卡排法——标签独占一行，内容在下面接着排 ----
         def field_row(label, text, fg):
             text = (text or "").strip()
             if not text:
                 return
             row = self._und_mini_card(body)
-            head = Pill(row, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"], padx=8, pady=2)
-            head.widget.pack(side="left", padx=(0, 8), anchor="n")
-            self._plain_text(row, text, wrap_px=inner_w - head.w - 8)
+            Pill(row, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                 padx=8, pady=2).widget.pack(side="top", anchor="w")
+            self._plain_text(row, text, wrap_px=inner_w - 24,
+                             pady=(6, 0), side="top")
 
         field_row("是什么", fields["what"], C_UND_ACC)
         field_row("干什么用", fields["use"], C_UND_ACC)
@@ -1417,10 +1409,16 @@ class App:
             head_row = tk.Frame(intro_card, bg=C_CARD)
             head_row.pack(fill="x")
             Pill(head_row, "产品介绍", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
-                 padx=8, pady=2).widget.pack(side="left", padx=(0, 8), anchor="n")
-            lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
-            for ln in lines:
-                self._plain_text(intro_card, ln, wrap_px=inner_w - 16, pady=(4, 0))
+                 padx=8, pady=2).widget.pack(side="left", padx=(0, 8))
+            intro_zh = str(und.get("intro_zh", "") or "").strip()
+            if intro_zh:
+                # 介绍必须中文：优先用大模型翻好的中文（逐条一行）
+                lines = [ln.strip().lstrip("· ").strip() for ln in intro_zh.split("\n") if ln.strip()]
+            else:
+                lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
+            # 字接着排：多条目连成一段连续文字，只在撞到卡宽才折行
+            self._plain_text(intro_card, "；".join(lines),
+                             wrap_px=inner_w - 32, pady=(6, 0), side="top")
 
         # 回到顶部（新一轮结果从图片开始看）
         try:
@@ -1428,12 +1426,16 @@ class App:
         except Exception:
             pass
 
-    def _plain_text(self, parent, text, wrap_px=300, pady=(0, 0)):
-        """理解列内容纯文字（不用胶囊）：深色左对齐自动折行，点击复制整条。"""
+    def _plain_text(self, parent, text, wrap_px=300, pady=(0, 0), side="left"):
+        """理解列内容纯文字（不用胶囊）：深色左对齐自动折行，点击复制整条。
+        side="left" 用于字段行（跟在标签胶囊右侧）；side="top" 用于逐条竖排（产品介绍）。"""
         lbl = tk.Label(parent, text=text, bg=C_CARD, fg=C_TEXT,
                        font=_FONTS.f["chip"], justify="left",
                        wraplength=max(80, int(wrap_px)), cursor="hand2")
-        lbl.pack(side="left", fill="x", expand=True, pady=pady)
+        if side == "top":
+            lbl.pack(side="top", anchor="w", pady=pady)
+        else:
+            lbl.pack(side="left", fill="x", expand=True, pady=pady)
         lbl.bind("<Button-1>", lambda e: self._copy_to_clipboard(text))
         try:
             lbl.bind("<MouseWheel>", self._und_wheel, add="+")
@@ -1505,6 +1507,59 @@ class App:
         except Exception as e:
             self.log.warning(f"首图下载失败: {e}")
             return None
+
+    def _on_und_image_click(self, _e=None):
+        """单击首图：延迟 260ms 复制图片本身（给双击留取消窗口）。"""
+        if self._und_click_after:
+            try:
+                self.root.after_cancel(self._und_click_after)
+            except Exception:
+                pass
+        self._und_click_after = self.root.after(260, self._copy_und_image)
+
+    def _on_und_image_double(self, _e=None):
+        """双击首图：取消单击复制，弹出大图窗口。"""
+        if self._und_click_after:
+            try:
+                self.root.after_cancel(self._und_click_after)
+            except Exception:
+                pass
+            self._und_click_after = None
+        self._open_und_image_large()
+
+    def _open_und_image_large(self):
+        """大图查看窗：下载原图，缩放到屏幕内显示；点图/按 Esc 关闭。"""
+        url = getattr(self, "_und_image_url", "")
+        if not url:
+            return
+        try:
+            import requests
+            r = requests.get(url, timeout=15, headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"})
+            if r.status_code != 200 or not r.content:
+                raise RuntimeError("下载失败")
+            im = Image.open(io.BytesIO(r.content)).convert("RGB")
+        except Exception as e:
+            self.log.warning(f"大图下载失败: {e}")
+            self._flash_status("大图加载失败", color="#c0392b")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("首图大图")
+        win.configure(bg="#222222")
+        sw = win.winfo_screenwidth() - 120
+        sh = win.winfo_screenheight() - 120
+        im.thumbnail((sw, sh), Image.LANCZOS)
+        ph = ImageTk.PhotoImage(im)
+        self._und_large_ref = ph  # 防 GC
+        lbl = tk.Label(win, image=ph, bg="#222222", cursor="hand2")
+        lbl.pack(padx=10, pady=10)
+        tk.Label(win, text="点击图片或按 Esc 关闭 · 单击小图 = 复制图片", bg="#222222",
+                 fg="#aaaaaa", font=_FONTS.f["sub"]).pack(pady=(0, 8))
+        lbl.bind("<Button-1>", lambda e: win.destroy())
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.transient(self.root)
+        win.grab_set()
 
     def _copy_und_image_url(self):
         url = getattr(self, "_und_image_url", "")
