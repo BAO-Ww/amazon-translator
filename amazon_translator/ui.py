@@ -46,13 +46,16 @@ C_BRAND_HV    = "#4584e0"   # 主蓝悬停
 C_BRAND_PR    = "#1f55b3"   # 主蓝按下
 C_SUCCESS     = "#2e9e5b"   # 成功绿
 
-# 四档关键词配色
-C_TP_BG = "#e3f3e7"; C_TP_FG = "#1f6f3a"   # 精准·绿
-C_TM_BG = "#e3edf8"; C_TM_FG = "#205494"   # 主宽·蓝
-C_TR_BG = "#fdedda"; C_TR_FG = "#a95518"   # 相关·橙
-C_TS_BG = "#efe7fb"; C_TS_FG = "#6b46b8"   # 同功能·紫
-# 产品理解卡配色
-C_UND_BG = "#f3f6fb"; C_UND_ACC = "#2b6fd6"
+# 四档关键词配色：格子与胶囊统一白底，只用文字色 + 细边框区分档位（用户要求去底色）
+C_CARD_WHITE = "#ffffff"
+C_TP_FG = "#1f6f3a"   # 精准·绿
+C_TM_FG = "#205494"   # 主宽·蓝
+C_TR_FG = "#a95518"   # 相关·橙
+C_TS_FG = "#6b46b8"   # 同功能·紫
+# 兼容旧引用（布局/渲染里的 *_BG 统一指白底）
+C_TP_BG = C_TM_BG = C_TR_BG = C_TS_BG = C_CARD_WHITE
+# 产品理解卡配色（同样去底色）
+C_UND_BG = "#ffffff"; C_UND_ACC = "#2b6fd6"
 
 # ===================== 自绘进度条 =====================
 class _ProgressBar(tk.Frame):
@@ -656,13 +659,14 @@ class App:
         self._kw_grid.pack(fill="both", expand=True)
         self._kw_grid.columnconfigure(0, weight=1, uniform="kwcol")
         self._kw_grid.columnconfigure(1, weight=1, uniform="kwcol")
-        self._kw_grid.rowconfigure(1, weight=1)
-        self._kw_grid.rowconfigure(2, weight=1)
+        # 行高按内容自适应（不 weight 撑满），避免格子内部大片空白
+        self._kw_grid.rowconfigure(1, weight=0)
+        self._kw_grid.rowconfigure(2, weight=0)
 
         # 产品理解卡：横跨第一行整宽（AI 第零步"读懂产品"的可视化输出）
         self._und_card = tk.Frame(
             self._kw_grid, bg=C_UND_BG,
-            highlightthickness=1, highlightbackground=C_UND_ACC,
+            highlightthickness=1, highlightbackground=C_BORDER,
             padx=10, pady=7,
         )
         self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
@@ -681,7 +685,7 @@ class App:
                 highlightthickness=1, highlightbackground=C_BORDER,
                 padx=8, pady=6,
             )
-            tier_card.grid(row=row, column=col, sticky="nsew",
+            tier_card.grid(row=row, column=col, sticky="nw",
                            padx=(0, 5) if col == 0 else (5, 0), pady=3)
 
             # 档内标题行：胶囊标签（acc 深底白字）+ 灰字说明
@@ -695,7 +699,7 @@ class App:
             # chip group 容器（acc 色细边框圈住关键词组）
             group_box = tk.Frame(
                 tier_card, bg=bg,
-                highlightthickness=1, highlightbackground=acc,
+                highlightthickness=1, highlightbackground=C_BORDER,
                 padx=6, pady=4,
             )
             group_box.pack(fill="both", expand=True, pady=(5, 0))
@@ -1254,7 +1258,8 @@ class App:
         self._flash_status("已清空")
 
     # -------------------- 产品理解卡（全胶囊） --------------------
-    def _render_understanding(self, und: dict, product_info: str = "", image_url: str = ""):
+    def _render_understanding(self, und: dict, product_info: str = "",
+                              image_url: str = "", dimensions: str = ""):
         """全胶囊展示：产品理解 / 尺寸 / 产品介绍 / 首图（可点击复制图链或图片）。"""
         und = und or {}
         fields = {
@@ -1279,14 +1284,20 @@ class App:
             except Exception:
                 pass
 
-        # 布局：首图（左，固定 150px）+ 胶囊区（右，弹性）
+        # 布局：首图（左，固定 150px）+ 胶囊区（右，两栏铺满宽度）
         body = tk.Frame(self._und_card, bg=C_UND_BG)
         body.pack(fill="x")
         img_col = tk.Frame(body, bg=C_UND_BG, width=150)
-        img_col.pack(side="left", fill="y", padx=(0, 10))
+        img_col.pack(side="left", fill="y", padx=(0, 12))
         img_col.pack_propagate(False)
         caps_col = tk.Frame(body, bg=C_UND_BG)
         caps_col.pack(side="left", fill="both", expand=True)
+        caps_col.columnconfigure(0, weight=1, uniform="undcap")
+        caps_col.columnconfigure(1, weight=1, uniform="undcap")
+        cap_left = tk.Frame(caps_col, bg=C_UND_BG)
+        cap_left.grid(row=0, column=0, sticky="nw", padx=(0, 8))
+        cap_right = tk.Frame(caps_col, bg=C_UND_BG)
+        cap_right.grid(row=0, column=1, sticky="nw", padx=(8, 0))
 
         # ---- 首图（点击复制图片链接 / 按钮复制图片本身）----
         self._und_image_ref = None  # 防 GC
@@ -1314,44 +1325,59 @@ class App:
             tk.Label(img_holder, text="无首图", bg=C_UND_BG, fg=C_SUB,
                      font=_FONTS.f["sub"]).pack()
 
-        # ---- 胶囊区：理解字段 + 尺寸 + 产品介绍 ----
-        def add_caps(label, text, bg, fg, on_click_text=None):
+        # ---- 胶囊区：理解字段 + 尺寸 + 产品介绍（两栏铺满）----
+        def add_caps(parent, label, text, bg, fg):
             if not text:
                 return
-            row = tk.Frame(caps_col, bg=C_UND_BG)
+            row = tk.Frame(parent, bg=C_UND_BG)
             row.pack(fill="x", pady=(3, 0))
             head = Pill(row, label + "：", bg, "#ffffff", _FONTS.f["sub"], padx=8, pady=2)
             head.widget.pack(side="left", padx=(0, 5))
-            payload = on_click_text or text
             pill = Pill(row, text, "#ffffff", fg, _FONTS.f["chip"],
-                        on_click=lambda p=payload: self._copy_to_clipboard(p),
+                        on_click=lambda p=text: self._copy_to_clipboard(p),
                         padx=10, pady=4)
             pill.widget.pack(side="left")
 
-        add_caps("是什么", fields["what"], C_UND_ACC, C_UND_ACC)
-        add_caps("干什么用", fields["use"], C_UND_ACC, C_UND_ACC)
-        add_caps("尺寸大小", fields["size"], "#a95518", "#a95518")
-        add_caps("用在哪里", fields["where"], C_UND_ACC, C_UND_ACC)
-        add_caps("还能用在", fields["more"], C_UND_ACC, C_UND_ACC)
-        add_caps("选品建议", fields["advice"], C_SUCCESS, C_SUCCESS)
-        add_caps("替代品", fields["alt"], C_UND_ACC, C_UND_ACC)
+        # 左栏：是什么 / 干什么用 / 尺寸 / 用在哪里
+        add_caps(cap_left, "是什么", fields["what"], C_UND_ACC, C_UND_ACC)
+        add_caps(cap_left, "干什么用", fields["use"], C_UND_ACC, C_UND_ACC)
+        add_caps(cap_left, "尺寸大小", fields["size"], "#a95518", "#a95518")
+        add_caps(cap_left, "用在哪里", fields["where"], C_UND_ACC, C_UND_ACC)
+        # 详情页原始尺寸（如 9 x 1 x 0.8 英寸）→ 自动换算成厘米
+        if dimensions:
+            add_caps(cap_left, "详情页尺寸",
+                     self._dimensions_with_cm(dimensions), "#a95518", "#a95518")        # 右栏：还能用在 / 选品建议 / 替代品 / 产品介绍
+        add_caps(cap_right, "还能用在", fields["more"], C_UND_ACC, C_UND_ACC)
+        add_caps(cap_right, "选品建议", fields["advice"], C_SUCCESS, C_SUCCESS)
+        add_caps(cap_right, "替代品", fields["alt"], C_UND_ACC, C_UND_ACC)
 
-        # 产品介绍（卖家原文，逐条胶囊，可复制；最多 5 条，每条截断 120 字）
+        # 产品介绍（卖家原文，右栏逐条胶囊，可复制；最多 4 条，每条截断 90 字）
         if pinfo:
-            intro_row = tk.Frame(caps_col, bg=C_UND_BG)
+            intro_row = tk.Frame(cap_right, bg=C_UND_BG)
             intro_row.pack(fill="x", pady=(4, 0))
             Pill(intro_row, "产品介绍：", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
                  padx=8, pady=2).widget.pack(side="left", padx=(0, 5))
             lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
-            for ln in lines[:5]:
-                txt = ln if len(ln) <= 120 else ln[:120] + "…"
+            for ln in lines[:4]:
+                txt = ln if len(ln) <= 90 else ln[:90] + "…"
                 pill = Pill(intro_row, txt, "#ffffff", "#6b4fa0", _FONTS.f["chip"],
                             on_click=lambda p=ln: self._copy_to_clipboard(p),
                             padx=10, pady=4)
                 pill.widget.pack(side="left", padx=(0, 5), pady=2)
-                pill.widget.bind("<Configure>", lambda e: self._schedule_reflow())
 
         self._und_card.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+    @staticmethod
+    def _dimensions_with_cm(text: str) -> str:
+        """详情页尺寸英寸→厘米：9 x 1 x 0.8 英寸 → 9 x 1 x 0.8 英寸（约22.9 x 2.5 x 2.0厘米）。"""
+        s = (text or "").strip()
+        nums = re.findall(r"\d+(?:\.\d+)?", s)
+        if not nums:
+            return s
+        if "英寸" in s or "inch" in s.lower() or '"' in s:
+            cm = [round(float(n) * 2.54, 1) for n in nums[:4]]
+            return s + "（约" + " x ".join(f"{c:g}" for c in cm) + "厘米）"
+        return s
 
     def _load_web_image(self, url: str, size=(140, 140)):
         """下载首图并缩放为 PhotoImage（主线程调用，tk 图片对象需主线程创建）。"""
@@ -1614,17 +1640,17 @@ class App:
                 if kind == "translate":
                     # payload 兼容：纯标题字符串 / (标题, 产品介绍, 首图URL)
                     if isinstance(payload, tuple):
-                        title, pinfo, img_url = (tuple(payload) + ("", "", ""))[:3]
+                        title, pinfo, img_url, dims = (tuple(payload) + ("", "", "", ""))[:4]
                     else:
-                        title, pinfo, img_url = payload, "", ""
+                        title, pinfo, img_url, dims = payload, "", "", ""
                     result, kws, kw_zh, und, engine = self._do_translate(title, pinfo)
                     self._job_q.put(("done_translate", (
-                        seq, result, kws, kw_zh, und, (title, pinfo, img_url), engine)))
+                        seq, result, kws, kw_zh, und, (title, pinfo, img_url, dims), engine)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
                     # 链接 → 抓标题 + 产品介绍 + 首图 URL
-                    title, pinfo, img_url = fetch_product(payload)
-                    self._job_q.put(("done_fetch", (seq, title, pinfo, img_url)))
+                    title, pinfo, img_url, dims = fetch_product(payload)
+                    self._job_q.put(("done_fetch", (seq, title, pinfo, img_url, dims)))
                     # fetch 成功故意不 put idle：由 done_fetch 处理器启动 translate，translate 完成才统一 idle
             except Exception as e:
                 self.log.warning("job[%s#%d] 异常: %s: %s", kind, seq, type(e).__name__, e)
@@ -1751,7 +1777,7 @@ class App:
             # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
             self._render_keywords(kws, engine, kw_zh)
             payload = src_payload if isinstance(src_payload, tuple) else (str(src_payload), "", "")
-            title, pinfo, img_url = (tuple(payload) + ("", "", ""))[:3]
+            title, pinfo, img_url, dims = (tuple(payload) + ("", "", "", ""))[:4]
             self._render_understanding(und, product_info=pinfo, image_url=str(img_url or ""))
             self._flash_status(f"完成 · {engine}")
         elif kind == "done_fetch":
@@ -1759,6 +1785,7 @@ class App:
             title = str(data[0]) if data else ""
             pinfo = str(data[1]) if len(data) > 1 else ""
             img_url = str(data[2]) if len(data) > 2 else ""
+            dims = str(data[3]) if len(data) > 3 else ""
             self.input_text.delete("1.0", "end")
             self.input_text._placeholder_on = False
             self.input_text.insert("1.0", title)
@@ -1766,7 +1793,7 @@ class App:
             self._auto_last = title
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
-            self._submit_job("translate", (title, pinfo, img_url))
+            self._submit_job("translate", (title, pinfo, img_url, dims))
         elif kind == "update_found":
             self._show_update_banner(data)
         elif kind == "update_none":

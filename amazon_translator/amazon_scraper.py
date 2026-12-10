@@ -123,6 +123,31 @@ _INFO_NOISE_RE = re.compile(
 _INFO_MAX_CHARS = 1200  # 喂给大模型的介绍上限（免费模型上下文有限，取最前面的要点）
 
 
+def _extract_dimensions(soup) -> str:
+    """抓详情页『产品尺寸 / Product Dimensions』，如 9 x 1 x 0.8 英寸。"""
+    try:
+        # 技术细节表：#productDetails_techSpec_section_1 / detailBullets_feature_div
+        for table in soup.select("table.a-keyvalue, #productDetails_techSpec_section_1"):
+            for tr in table.select("tr"):
+                cells = tr.find_all(["th", "td"])
+                if len(cells) < 2:
+                    continue
+                key = cells[0].get_text(" ", strip=True).lower()
+                val = cells[1].get_text(" ", strip=True)
+                if ("尺寸" in key or "dimension" in key) and val:
+                    return val
+        # detail bullets
+        for li in soup.select("#detailBullets_feature_div li"):
+            txt = li.get_text(" ", strip=True)
+            if "尺寸" in txt or "dimension" in txt.lower():
+                m = re.search(r"[:：]\s*(.+)", txt)
+                if m:
+                    return m.group(1).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _extract_image(soup) -> str:
     """抓主图 URL：优先 og:image / productImage 的 data-old-hires → hiRes → src。"""
     try:
@@ -160,10 +185,10 @@ def _extract_image(soup) -> str:
     return ""
 
 
-def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, str]:
-    """抓产品标题 + 介绍 + 首图 URL，返回 (title, info, image_url)。
+def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, str, str]:
+    """抓产品标题 + 介绍 + 首图 URL + 产品尺寸，返回 (title, info, image_url, dimensions)。
 
-    info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回 ("", "", "")
+    info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回空串
     ——标题照样能翻，只是模型少一份参考材料。
     """
     soup = _fetch_page(url_or_asin, timeout)
@@ -173,6 +198,7 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
             "Amazon 页面未识别到产品标题（可能被反爬拦截），建议手动粘贴原标题"
         )
     image_url = _extract_image(soup)
+    dimensions = _extract_dimensions(soup)
 
     parts: list[str] = []
 
@@ -197,13 +223,17 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
         except Exception:
             pass
 
+    # 尺寸信息拼进介绍末尾，让 LLM 能读到并换算成厘米
+    if dimensions:
+        parts.append("· 产品尺寸（详情页标注）: " + dimensions)
+
     info = "\n".join(parts)
     if len(info) > _INFO_MAX_CHARS:
         info = info[:_INFO_MAX_CHARS] + "…"
-    return title, info, image_url
+    return title, info, image_url, dimensions
 
 
 def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
     """只抓标题（兼容旧调用）。"""
-    title, _, _ = fetch_product(url_or_asin, timeout)
+    title, _, _, _ = fetch_product(url_or_asin, timeout)
     return title

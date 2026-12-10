@@ -49,7 +49,7 @@ _PROMPT_TEMPLATE = (
     "  没有介绍就凭标题和你的常识推理。你要想清楚下面这些问题：\n"
     "    ① 这个商品到底是什么东西？\n"
     "    ② 它是干什么用的？是成品还是配件/耗材/替换件？\n"
-    "    ②b 产品的尺寸大小是多少？（从标题/介绍里找英寸/厘米/直径/容量等，如 1.27in、5-6 QT）\n"    "    ③ 它具体用在哪里？（装在什么设备上、什么场景/场合下使用）\n"
+    "    ②b 产品的尺寸大小是多少？（从标题/介绍里找英寸/厘米/直径/容量等，如 1.27in、5-6 QT）。**英寸必须同时换算成厘米：1英寸=2.54厘米**，写成「9英寸（约22.9厘米）」。\n"    "    ③ 它具体用在哪里？（装在什么设备上、什么场景/场合下使用）\n"
     "    ④ 除了介绍里写的主要用途，还有什么地方也能用上它？（合理延伸的其它场景）\n"
     "    ⑤ 给卖家的建议：这个品适合什么人群/市场，选品或标题该突出什么卖点。\n"
     "    ⑥ 买家想要这个功能时，还会用什么别的词来搜它？（同义叫法/同类替代品的叫法）\n"
@@ -133,7 +133,7 @@ _PROMPT_TEMPLATE = (
 
     "【示例1】百叶窗端盖（注意：Vinyl Repair Kit 照抄，绝不写成 Vinyl Shutter Repair Kit）\n"
     "标题：Plantation Shutter Tilt Bar End Caps for Hunter Douglas, 4 Pack Vinyl Repair Kit, Fits Breezeway Slider Bar, Secures Control Rods, Connector Replacement, Durable Plastic, DIY Hardware Set\n"
-    '输出：{{"translation":"亨特道格拉斯百叶窗倾斜杆端盖，4个装乙烯基维修套件，适配Breezeway滑动杆，固定控制杆，连接件替换，耐用塑料，DIY五金套装","understanding":{{"what":"百叶窗倾斜杆端盖（塑料配件）","use":"卡在百叶窗活动倾斜杆两端，固定并连接控制杆","where":"装在室内百叶窗（Plantation/Hunter Douglas）的活动倾斜杆端部，用于窗户遮阳调节场景","size":"约7/16英寸宽×1/2英寸高（端盖尺寸）","more":"也可用于 PVC/木质百叶窗、垂直帘的倾斜杆维修，或 DIY 家居窗帘杆固定改造","advice":"适合窗饰配件卖家与家装维修人群，标题突出适配型号、尺寸（7/16英寸）和免工具安装","alt":"倾斜杆夹、百叶窗杆帽、百叶窗连接扣"}},"product_type":"百叶窗倾斜杆端盖（配件），固定百叶窗活动杆用","precise":["Tilt Bar End Caps","Shutter Tilt Bar","Plantation Shutter Tilt Bar","Tilt Bar","Control Rods"],"main":["Plantation Shutter Tilt Bar End Caps","Vinyl Repair Kit","Breezeway Slider Bar","Hunter Douglas"],"related":["Connector Replacement","Secures Control Rods","4 Pack"],"similar":["Shutter Repair Kit","Tilt Rod Clips","Blinds End Caps"],"kw_zh":{{"Plantation Shutter Tilt Bar":"百叶窗倾斜杆","Tilt Bar":"倾斜杆","Control Rods":"控制杆","Tilt Bar End Caps":"倾斜杆端盖","Shutter Tilt Bar":"百叶窗倾斜杆","Plantation Shutter Tilt Bar End Caps":"百叶窗倾斜杆端盖","Vinyl Repair Kit":"乙烯基维修套件","Breezeway Slider Bar":"滑动杆","Hunter Douglas":"亨特道格拉斯百叶窗","Connector Replacement":"连接件替换","Secures Control Rods":"固定控制杆","4 Pack":"4件装","Shutter Repair Kit":"百叶窗维修套件","Tilt Rod Clips":"倾斜杆夹子","Blinds End Caps":"百叶窗端盖"}}}}\n\n\n'
+    '输出：{{"translation":"亨特道格拉斯百叶窗倾斜杆端盖，4个装乙烯基维修套件，适配Breezeway滑动杆，固定控制杆，连接件替换，耐用塑料，DIY五金套装","understanding":{{"what":"百叶窗倾斜杆端盖（塑料配件）","use":"卡在百叶窗活动倾斜杆两端，固定并连接控制杆","where":"装在室内百叶窗（Plantation/Hunter Douglas）的活动倾斜杆端部，用于窗户遮阳调节场景","size":"约7/16英寸宽×1/2英寸高（约1.1×1.3厘米，端盖尺寸）","more":"也可用于 PVC/木质百叶窗、垂直帘的倾斜杆维修，或 DIY 家居窗帘杆固定改造","advice":"适合窗饰配件卖家与家装维修人群，标题突出适配型号、尺寸（7/16英寸）和免工具安装","alt":"倾斜杆夹、百叶窗杆帽、百叶窗连接扣"}},"product_type":"百叶窗倾斜杆端盖（配件），固定百叶窗活动杆用","precise":["Tilt Bar End Caps","Shutter Tilt Bar","Plantation Shutter Tilt Bar","Tilt Bar","Control Rods"],"main":["Plantation Shutter Tilt Bar End Caps","Vinyl Repair Kit","Breezeway Slider Bar","Hunter Douglas"],"related":["Connector Replacement","Secures Control Rods","4 Pack"],"similar":["Shutter Repair Kit","Tilt Rod Clips","Blinds End Caps"],"kw_zh":{{"Plantation Shutter Tilt Bar":"百叶窗倾斜杆","Tilt Bar":"倾斜杆","Control Rods":"控制杆","Tilt Bar End Caps":"倾斜杆端盖","Shutter Tilt Bar":"百叶窗倾斜杆","Plantation Shutter Tilt Bar End Caps":"百叶窗倾斜杆端盖","Vinyl Repair Kit":"乙烯基维修套件","Breezeway Slider Bar":"滑动杆","Hunter Douglas":"亨特道格拉斯百叶窗","Connector Replacement":"连接件替换","Secures Control Rods":"固定控制杆","4 Pack":"4件装","Shutter Repair Kit":"百叶窗维修套件","Tilt Rod Clips":"倾斜杆夹子","Blinds End Caps":"百叶窗端盖"}}}}\n\n\n'
 
     "【示例2】过滤器喷嘴（商品是喷嘴，Fluval 是适配主产品品牌）\n"
     "标题：Replacement Output Nozzle for Fluval 07 Series External Aquarium Canister Filters Assembly for Fluval 107/207/307/407 Replacement Parts\n"
@@ -145,13 +145,13 @@ _PROMPT_TEMPLATE = (
 
     "【示例4】热水浴缸排水阀盖（商品是阀盖，Waterway 是适配主产品）\n"
     "标题：1.27in Hot Tub Drain Valves Cap Only fit for Waterway Pool and Spa Filters 602-9111 Black Drain Fill Valve Replace Waterway Drain Valve Replacement Parts\n"
-    '输出：{{"translation":"1.27英寸热水浴缸排水阀盖，仅适用于沃特威泳池和水疗过滤器602-9111，黑色排水填充阀，更换沃特威排水阀配件","understanding":{{"what":"浴缸/泳池排水阀盖（1.27英寸）","use":"拧在浴缸排水注水阀上，防漏并保护阀芯","where":"用在热水浴缸/泳池水疗过滤器的排水注水阀口（Waterway 602-9111），泡池排水场景","size":"1.27英寸口径","more":"也可用于同规格泳池设备排水口、按摩浴缸放水阀更换，或 spa 过滤系统维护","advice":"适合泳池水疗配件卖家，标题突出 1.27 英寸口径、适配型号与防漏密封卖点","alt":"浴缸排水口盖、水疗池放水阀盖、泳池过滤器排水盖"}},"product_type":"热水浴缸排水阀盖（配件），拧在排水/注水阀上","precise":["Drain Valves Cap","Hot Tub Drain Valves Cap","Drain Fill Valve","Drain Valve","602-9111"],"main":["Hot Tub Drain Valves Cap","Waterway Pool and Spa Filters","Waterway Drain Valve"],"related":["Drain Fill Valve","Replacement Parts","602-9111"],"similar":["Hot Tub Drain Cap","Spa Drain Valve Cap","Pool Filter Drain Cap"],"kw_zh":{{"Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Drain Fill Valve":"排水填充阀","602-9111":"型号602-9111","Drain Valves Cap":"排水阀盖","Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Waterway Pool and Spa Filters":"沃特威泳池水疗过滤器","Waterway Drain Valve":"沃特威排水阀","Drain Fill Valve":"排水填充阀","Replacement Parts":"替换配件","602-9111":"型号 602-9111","Hot Tub Drain Cap":"浴缸排水盖","Spa Drain Valve Cap":"水疗排水阀盖","Pool Filter Drain Cap":"泳池滤器排水盖"}}}}\n\n\n'
+    '输出：{{"translation":"1.27英寸热水浴缸排水阀盖，仅适用于沃特威泳池和水疗过滤器602-9111，黑色排水填充阀，更换沃特威排水阀配件","understanding":{{"what":"浴缸/泳池排水阀盖（1.27英寸）","use":"拧在浴缸排水注水阀上，防漏并保护阀芯","where":"用在热水浴缸/泳池水疗过滤器的排水注水阀口（Waterway 602-9111），泡池排水场景","size":"1.27英寸口径（约3.2厘米）","more":"也可用于同规格泳池设备排水口、按摩浴缸放水阀更换，或 spa 过滤系统维护","advice":"适合泳池水疗配件卖家，标题突出 1.27 英寸口径、适配型号与防漏密封卖点","alt":"浴缸排水口盖、水疗池放水阀盖、泳池过滤器排水盖"}},"product_type":"热水浴缸排水阀盖（配件），拧在排水/注水阀上","precise":["Drain Valves Cap","Hot Tub Drain Valves Cap","Drain Fill Valve","Drain Valve","602-9111"],"main":["Hot Tub Drain Valves Cap","Waterway Pool and Spa Filters","Waterway Drain Valve"],"related":["Drain Fill Valve","Replacement Parts","602-9111"],"similar":["Hot Tub Drain Cap","Spa Drain Valve Cap","Pool Filter Drain Cap"],"kw_zh":{{"Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Drain Fill Valve":"排水填充阀","602-9111":"型号602-9111","Drain Valves Cap":"排水阀盖","Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Waterway Pool and Spa Filters":"沃特威泳池水疗过滤器","Waterway Drain Valve":"沃特威排水阀","Drain Fill Valve":"排水填充阀","Replacement Parts":"替换配件","602-9111":"型号 602-9111","Hot Tub Drain Cap":"浴缸排水盖","Spa Drain Valve Cap":"水疗排水阀盖","Pool Filter Drain Cap":"泳池滤器排水盖"}}}}\n\n\n'
 
     "现在处理这条标题：\n\n"
     "{title}\n"
     "{info}\n"
     "严格只输出一个 JSON（不要任何其它文字、不要 Markdown 代码块）：\n"
-    '{{"translation": "中文译文", "understanding": {{"what": "这个产品是什么（中文，≤20字）", "use": "干什么用（中文，一句话）", "where": "用在哪里——装在什么设备/什么场景（中文，一句话）", "size": "产品尺寸大小（标题/介绍里的英寸/厘米/直径/容量等，中文，没有就写未见标注）", "more": "还能用在哪里——合理延伸的其它用途场景（中文，1-2句）", "advice": "给卖家的建议——适合什么人群/市场、标题该突出什么卖点（中文，1-2句）", "alt": "同类替代品/其它叫法（中文，顿号分隔，2-4个）"}}, "precise": ["..."], "main": ["..."], "related": ["..."], "similar": ["..."], "kw_zh": {{"英文关键词": "中文", ...}}}}'
+    '{{"translation": "中文译文", "understanding": {{"what": "这个产品是什么（中文，≤20字）", "use": "干什么用（中文，一句话）", "where": "用在哪里——装在什么设备/什么场景（中文，一句话）", "size": "产品尺寸大小（中文；英寸要换算成厘米，格式如「9英寸（约22.9厘米）」；没有就写未见标注）", "more": "还能用在哪里——合理延伸的其它用途场景（中文，1-2句）", "advice": "给卖家的建议——适合什么人群/市场、标题该突出什么卖点（中文，1-2句）", "alt": "同类替代品/其它叫法（中文，顿号分隔，2-4个）"}}, "precise": ["..."], "main": ["..."], "related": ["..."], "similar": ["..."], "kw_zh": {{"英文关键词": "中文", ...}}}}'
 )
 
 # 有产品介绍时拼进 {info} 占位符的块；无介绍时传空串
@@ -192,7 +192,7 @@ class _LLMCache:
         # 同标题可能来自不同链接（产品介绍不同），把介绍内容也编进键。
         import hashlib
         info_tag = hashlib.md5(_normalize(info).encode("utf-8")).hexdigest()[:8] if info else "-"
-        return f"{model}::pv9::{_normalize(title)}::{info_tag}"
+        return f"{model}::pv10::{_normalize(title)}::{info_tag}"
 
     def get(self, model: str, title: str, info: str = ""):
         k = self._key(model, title, info)
