@@ -5,3 +5,8 @@ Pillow>=10.0
 pyinstaller>=6.0
 # 翻译引擎自实现（requests + MyMemory/Bing/Google 多端点 fallback）
 # 已不再依赖第三方 translate 库，保证 EXE 体积与稳定性
+# v2.12.10：真实浏览器内核抓取（Amazon 反爬免疫）——按平台装对应引擎
+pyobjc-core>=10; sys_platform == "darwin"
+pyobjc-framework-Cocoa>=10; sys_platform == "darwin"
+pyobjc-framework-WebKit>=10; sys_platform == "darwin"
+pywebview>=5.4; sys_platform == "win32"

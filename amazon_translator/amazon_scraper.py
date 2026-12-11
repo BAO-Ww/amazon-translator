@@ -11,11 +11,17 @@ v2.12.0：新增 fetch_product —— 粘贴链接时把产品介绍一并抓回
 （同功能词/替代品叫法只有读懂产品才找得准）。
 """
 from __future__ import annotations
+import os
 import re
 import time
 import json
 import requests
 from bs4 import BeautifulSoup
+
+from . import config as _config
+from .webview_fetcher import (
+    webview_available, webview_fetch, is_bot_or_invalid, configure_proxy,
+)
 
 # 真人浏览器指纹：UA 池（桌面 Chrome / Edge / 移动 Safari），同一次会话内固定一个
 _UA_POOL = [
@@ -160,6 +166,99 @@ def _fetch_page(url_or_asin: str, timeout: float = 10.0):
     )
 
 
+# ---------------------------------------------------------------- 真实内核 ----
+# v2.12.10：requests 伪装指纹已被 Amazon 全面识别（实测无论 UA/TLS 都被拦），
+# 唯一稳定方案是用系统真实浏览器内核加载页面（macOS WKWebView / Windows WebView2）。
+# requests 路径仅作为内核不可用时的后备。
+
+def _extract_slug_words(url_or_asin: str) -> str:
+    """从商品 URL 里提取 /dp/ 前的商品名 slug，如
+    amazon.com/Shimeyao-Heavy-Duty-Universal-Adjustable-Surveillance/dp/B0XXXX
+    → "Shimeyao Heavy Duty Universal Adjustable Surveillance"（去掉短词）。"""
+    m = re.search(
+        r"amazon\.[a-z]{2,3}(?:\.[a-z]{2})?/([A-Za-z0-9][A-Za-z0-9\-]{3,}?)/dp/",
+        url_or_asin, re.I)
+    if not m:
+        return ""
+    words = [w for w in m.group(1).split("-") if len(w) >= 3]
+    return " ".join(words)
+
+
+def _pick_asin_from_search(search_html: str, slug_words: str) -> str:
+    """在搜索结果页里找与 slug 词重合度最高的商品 ASIN（自愈失效 ASIN）。"""
+    if not search_html:
+        return ""
+    words = [w.lower() for w in slug_words.split() if len(w) >= 3]
+    if not words:
+        return ""
+    best, best_score = "", 0
+    seen = set()
+    for m in re.finditer(r'data-asin="(B0[A-Z0-9]{8})"', search_html):
+        asin = m.group(1)
+        if asin in seen:
+            continue
+        seen.add(asin)
+        seg = search_html[m.end():m.end() + 6000].lower()
+        score = sum(1 for w in words if w in seg)
+        if score > best_score:
+            best, best_score = asin, score
+    need = max(2, len(words) // 2)  # 至少对上一半关键词才算命中
+    return best if best_score >= need else ""
+
+
+def _webview_fetch_product_page(url_or_asin: str, timeout: float):
+    """真实内核抓 dp 页。返回 (html, engine)；引擎失败返回 ("", "")。
+
+    流程：dp 页 → 无效且 URL 带 slug 时搜索自愈 → 用真实 ASIN 再抓 dp。
+    最多 3 个页面请求（1 dp + 1 搜索 + 1 dp），符合"不硬刚"铁律。
+    """
+    asin = extract_asin(url_or_asin)
+    m = re.search(r"(?:www\.|smile\.)?amazon\.([a-z]{2,3}(?:\.[a-z]{2})?)",
+                  url_or_asin, re.I)
+    tld = m.group(1).lower() if m else "com"
+
+    # 语言由 webview_fetcher 里的 AppleLanguages 偏好控制（en-US），
+    # Amazon 会按中国 IP 强制下发中文页，URL 参数压不住，必须从偏好层解决
+    target = f"https://www.amazon.{tld}/dp/{asin}"
+    html = webview_fetch(target, timeout)
+    if html and not is_bot_or_invalid(html):
+        return html, "webview"
+
+    # ASIN 失效自愈：用户复制的链接偶有 ASIN 损坏（404 狗页），
+    # 用 URL 里的商品名 slug 搜索，找重合度最高的真实商品
+    slug = _extract_slug_words(url_or_asin)
+    if slug:
+        search_html = webview_fetch(
+            f"https://www.amazon.{tld}/s?k=" + requests.utils.quote(slug),
+            timeout)
+        real_asin = _pick_asin_from_search(search_html, slug)
+        if real_asin:
+            html = webview_fetch(
+                f"https://www.amazon.{tld}/dp/{real_asin}", timeout)
+            if html and not is_bot_or_invalid(html):
+                return html, "webview"
+    return "", ""
+
+
+def _ensure_engine_proxy():
+    """把 config 里的 Amazon 抓取代理同步给真实内核（每次抓取前调用，幂等）。"""
+    try:
+        configure_proxy(_config.get_amazon_proxy())
+    except Exception:
+        pass
+
+
+def _get_page_html(url_or_asin: str, timeout: float = 10.0):
+    """抓产品页 HTML：真实内核优先，requests 伪装路径后备。返回 (html, engine)。"""
+    _ensure_engine_proxy()
+    if webview_available():
+        html, engine = _webview_fetch_product_page(url_or_asin, timeout=max(30.0, timeout * 3))
+        if html:
+            return html, engine
+    soup, html = _fetch_page(url_or_asin, timeout)  # 旧 requests 路径兜底
+    return html, "requests"
+
+
 def _extract_title(soup) -> str:
     """从页面里识别产品标题（三层兜底 + 反爬假标题识别）。"""
     el = soup.select_one("#productTitle")
@@ -232,6 +331,7 @@ _SEARCH_IMG_RE = re.compile(
 def fetch_image_by_title(title: str, timeout: float = 10.0) -> str:
     """纯标题翻译时按标题搜 Amazon，取第一个结果的商品主图。
 
+    v2.12.10：真实内核优先（反爬免疫）；requests 仅作后备。
     铁律：最多两次请求（间隔 2.5s），被反爬拦截直接放弃返回空串，绝不硬爬。
     返回高清图 URL（._AC_* 规格统一放大为 _AC_SL1500_）。
     """
@@ -243,7 +343,42 @@ def fetch_image_by_title(title: str, timeout: float = 10.0) -> str:
     tld = m.group(1).lower() if m else "com"
     target = f"https://www.amazon.{tld}/s?k=" + requests.utils.quote(title.strip())
 
+    def _pick(html: str) -> str:
+        m1 = _SEARCH_IMG_RE.search(html)
+        url = ""
+        if m1:
+            url = m1.group(1)
+        else:
+            for cand in _PRODUCT_IMG_RE.findall(html):
+                # 滤掉图标/占位图（透明像素、加载圈、播放键）
+                if any(x in cand for x in ("transparent-pixel", "play-icon",
+                                           "loading", "sprite", "nav-", "gray-pixel")):
+                    continue
+                url = cand
+                break
+        if not url:
+            return ""
+        # 高清化：._AC_UY218_ 之类规格统一替换成 ._AC_SL1500_
+        return re.sub(r"\._AC_[A-Z0-9]+_\.", "._AC_SL1500_.", url)
+
+    # 真实内核路径（英文页由代理出口决定：中国出口 Amazon 强制中文）
+    if webview_available():
+        _ensure_engine_proxy()
+        html = webview_fetch(
+            f"https://www.amazon.{tld}/s?k=" + requests.utils.quote(title.strip()),
+            max(30.0, timeout * 3))
+        if html and not is_bot_or_invalid(html):
+            return _pick(html)
+
+    # requests 后备
     sess = _get_session()
+    try:
+        p = _config.get_amazon_proxy()
+    except Exception:
+        p = ""
+    if p and not (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+                  or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")):
+        sess.proxies.update({"http": p, "https": p})
     for attempt in range(2):
         try:
             r = sess.get(target, timeout=timeout)
@@ -254,21 +389,7 @@ def fetch_image_by_title(title: str, timeout: float = 10.0) -> str:
                 time.sleep(2.5)
                 continue
             return ""
-        m1 = _SEARCH_IMG_RE.search(r.text)
-        if m1:
-            url = m1.group(1)
-        else:
-            for cand in _PRODUCT_IMG_RE.findall(r.text):
-                # 滤掉图标/占位图（透明像素、加载圈、播放键）
-                if any(x in cand for x in ("transparent-pixel", "play-icon",
-                                           "loading", "sprite", "nav-", "gray-pixel")):
-                    continue
-                url = cand
-                break
-            else:
-                return ""
-        # 高清化：._AC_UY218_ 之类规格统一替换成 ._AC_SL1500_
-        return re.sub(r"\._AC_[A-Z0-9]+_\.", "._AC_SL1500_.", url)
+        return _pick(r.text)
     return ""
 
 
@@ -342,12 +463,15 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
 
     info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回空串
     ——标题照样能翻，只是模型少一份参考材料。
+
+    v2.12.10：改用真实浏览器内核加载（反爬免疫），requests 仅作后备。
     """
-    soup, html = _fetch_page(url_or_asin, timeout)
+    html, engine = _get_page_html(url_or_asin, timeout)
+    soup = BeautifulSoup(html, "lxml")
     title = _extract_title(soup)
     if not title:
         raise RuntimeError(
-            "Amazon 页面未识别到产品标题（可能被反爬拦截），建议手动粘贴原标题"
+            "Amazon 页面未识别到产品标题，建议手动粘贴原标题"
         )
     image_url = _extract_image(soup, html)
     dimensions = _extract_dimensions(soup)

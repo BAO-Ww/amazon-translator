@@ -22,6 +22,7 @@ from PIL import Image, ImageDraw, ImageTk
 from .translator import Translator
 from .keywords import extract_keywords_tiered
 from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
+from .webview_fetcher import configure_proxy
 from .llm import LLMClient
 from . import config as app_config
 from . import __version__
@@ -1028,7 +1029,7 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title("设置")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("560x330")
+        dlg.geometry("560x470")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
@@ -1083,11 +1084,48 @@ class App:
               _FONTS.f["sub"], on_click=lambda: self._check_update(True),
               padx=12, pady=5).widget.pack(side="left", padx=(6, 0))
 
+        # ---- Amazon 抓取代理（真实内核抓取出英文页的关键开关） ----
+        tk.Frame(card, bg=C_CARD, height=18).pack(fill="x")
+
+        tk.Label(card, text="Amazon 抓取代理", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(anchor="w")
+        tk.Label(
+            card,
+            text="抓取亚马逊页面已改用真实浏览器内核（免反爬）。想让页面保持英文原文"
+                 "（翻译与关键词需要），填本机代理的混合端口，如 http://127.0.0.1:7890"
+                 "（FlClash / Clash 默认）。留空 = 直连，页面可能显示中文。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=480, justify="left",
+        ).pack(anchor="w", pady=(2, 6))
+
+        proxy_row = tk.Frame(card, bg=C_CARD)
+        proxy_row.pack(fill="x")
+        self._amazon_proxy_var = tk.StringVar(value=app_config.get_amazon_proxy())
+        proxy_entry = tk.Entry(
+            proxy_row, textvariable=self._amazon_proxy_var,
+            font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
+            relief="solid", bd=1, highlightthickness=1,
+            highlightcolor=C_BRAND, highlightbackground=C_BORDER,
+        )
+        proxy_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        Pill(proxy_row, "保存", C_BRAND, "#ffffff",
+              _FONTS.f["sub"], on_click=self._save_amazon_proxy,
+              padx=12, pady=5).widget.pack(side="left", padx=(8, 0))
+
         self._settings_hint = tk.Label(
             card, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
             anchor="w", wraplength=480, justify="left",
         )
         self._settings_hint.pack(fill="x", pady=(6, 0))
+
+    def _save_amazon_proxy(self):
+        """保存 Amazon 抓取代理并立即对真实内核生效。"""
+        url = (self._amazon_proxy_var.get() or "").strip()
+        app_config.set_amazon_proxy(url)
+        configure_proxy(url)
+        self._settings_hint.configure(
+            text="已保存抓取代理：" + (url or "直连（页面可能为中文）"),
+            fg=C_SUCCESS)
 
     def _reset_update_source(self):
         """恢复默认更新源（删除本地配置项，回落到内置代理地址）。"""

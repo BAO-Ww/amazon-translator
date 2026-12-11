@@ -132,3 +132,35 @@ def set_update_access_key(key: str):
     cfg = load_config()
     cfg["update_access_key"] = (key or "").strip()
     save_config(cfg)
+
+
+# ---------------------------------------------------------------- Amazon 抓取代理 ----
+# v2.12.10：Amazon 按 IP 地域强制本地化——中国出口拿到的是中文页（cookie/URL 参数
+# 全压不住），而本工具的翻译/关键词流程需要英文原文。真实浏览器内核抓取已免疫反爬，
+# 但要出英文页必须让内核走代理（用户本机 FlClash/Clash 类工具的混合端口）。
+
+def get_amazon_proxy() -> str:
+    """Amazon 抓取代理（HTTP 代理地址，如 http://127.0.0.1:7890）。
+
+    优先级：config.json 的 amazon_proxy > 环境变量 > 空（直连，页面可能为中文）。
+    """
+    cfg = load_config()
+    url = str(cfg.get("amazon_proxy", "") or "").strip()
+    if url:
+        return url
+    for k in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"):
+        v = os.environ.get(k, "").strip()
+        if v:
+            return v
+    return ""
+
+
+def set_amazon_proxy(url: str):
+    """设置 Amazon 抓取代理。传空串 = 直连（删除配置项）。"""
+    cfg = load_config()
+    url = (url or "").strip()
+    if url:
+        cfg["amazon_proxy"] = url
+    else:
+        cfg.pop("amazon_proxy", None)
+    save_config(cfg)
