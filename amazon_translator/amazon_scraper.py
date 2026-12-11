@@ -217,7 +217,59 @@ def _extract_dimensions(soup) -> str:
     return ""
 
 
+_LARGE_RE = re.compile(r'"large"\s*:\s*"(https://m\.media-amazon\.com/images/I/[^"]+)"')
 _HIRES_RE = re.compile(r'"hiRes"\s*:\s*"(https://[^"]+)"')
+
+
+# 商品主图 URL 特征：m.media-amazon.com/images/I/<id>._<规格>.jpg
+_PRODUCT_IMG_RE = re.compile(
+    r'https://m\.media-amazon\.com/images/I/[A-Za-z0-9%+\-._]+\.(?:jpg|png)',
+    re.I)
+_SEARCH_IMG_RE = re.compile(
+    r'"hiRes"\s*:\s*"(https://m\.media-amazon\.com/images/I/[^"]+)"')
+
+
+def fetch_image_by_title(title: str, timeout: float = 10.0) -> str:
+    """纯标题翻译时按标题搜 Amazon，取第一个结果的商品主图。
+
+    铁律：最多两次请求（间隔 2.5s），被反爬拦截直接放弃返回空串，绝不硬爬。
+    返回高清图 URL（._AC_* 规格统一放大为 _AC_SL1500_）。
+    """
+    if not (title or "").strip():
+        return ""
+    m = re.search(r"(?:www\.|smile\.)?amazon\.([a-z]{2,3}(?:\.[a-z]{2})?)",
+                  title, re.I)
+    # title 里一般不含域名，默认美国站
+    tld = m.group(1).lower() if m else "com"
+    target = f"https://www.amazon.{tld}/s?k=" + requests.utils.quote(title.strip())
+
+    sess = _get_session()
+    for attempt in range(2):
+        try:
+            r = sess.get(target, timeout=timeout)
+        except requests.RequestException:
+            return ""
+        if _looks_like_bot_page(r.text, r.status_code):
+            if attempt == 0:
+                time.sleep(2.5)
+                continue
+            return ""
+        m1 = _SEARCH_IMG_RE.search(r.text)
+        if m1:
+            url = m1.group(1)
+        else:
+            for cand in _PRODUCT_IMG_RE.findall(r.text):
+                # 滤掉图标/占位图（透明像素、加载圈、播放键）
+                if any(x in cand for x in ("transparent-pixel", "play-icon",
+                                           "loading", "sprite", "nav-", "gray-pixel")):
+                    continue
+                url = cand
+                break
+            else:
+                return ""
+        # 高清化：._AC_UY218_ 之类规格统一替换成 ._AC_SL1500_
+        return re.sub(r"\._AC_[A-Z0-9]+_\.", "._AC_SL1500_.", url)
+    return ""
 
 
 def _extract_image(soup, html: str = "") -> str:
@@ -258,13 +310,30 @@ def _extract_image(soup, html: str = "") -> str:
         m = _HIRES_RE.search(html)
         if m:
             return m.group(1).replace("\\u0026", "&").split()[0]
+        # hiRes 缺失的普遍情况：colorImages 里只有 "large"
+        m2 = _LARGE_RE.search(html)
+        if m2:
+            return m2.group(1).replace("\\u0026", "&").split()[0]
 
     try:
         og = soup.find("meta", attrs={"property": "og:image"})
-        if og and og.get("content", "").startswith("http"):
-            return og["content"]
+        content = (og.get("content") or "") if og else ""
+        if content:
+            if content.startswith("//"):     # 协议相对路径补 https
+                content = "https:" + content
+            if content.startswith("http"):
+                return content
     except Exception:
         pass
+
+    # 最后一层：全页扫第一个像商品主图的 URL（滤图标/占位图）
+    if html:
+        for cand in _PRODUCT_IMG_RE.findall(html):
+            if any(x in cand for x in ("transparent-pixel", "play-icon", "loading",
+                                       "sprite", "nav-", "gray-pixel", "no-img",
+                                       "media-icon", "_SL75_", "_SS40_")):
+                continue
+            return cand
     return ""
 
 

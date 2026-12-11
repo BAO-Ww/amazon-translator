@@ -21,7 +21,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 from .translator import Translator
 from .keywords import extract_keywords_tiered
-from .amazon_scraper import fetch_product, extract_asin
+from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
 from .llm import LLMClient
 from . import config as app_config
 from . import __version__
@@ -1816,6 +1816,12 @@ class App:
                         title, pinfo, img_url, dims = (tuple(payload) + ("", "", "", ""))[:4]
                     else:
                         title, pinfo, img_url, dims = payload, "", "", ""
+                    # 纯标题没有首图：按标题搜一次 Amazon 取主图（铁律：单请求，被拦即放弃）
+                    if not img_url and title:
+                        try:
+                            img_url = fetch_image_by_title(title)
+                        except Exception:
+                            img_url = ""
                     result, kws, kw_zh, und, engine = self._do_translate(title, pinfo)
                     self._job_q.put(("done_translate", (
                         seq, result, kws, kw_zh, und, (title, pinfo, img_url, dims), engine)))
