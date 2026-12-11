@@ -1363,7 +1363,8 @@ class App:
 
     # -------------------- 产品理解卡（竖列：图片在顶，胶囊顺下来） --------------------
     def _render_understanding(self, und: dict, product_info: str = "",
-                              image_url: str = "", dimensions: str = ""):
+                              image_url: str = "", dimensions: str = "",
+                              price: str = ""):
         """产品理解竖列：首图在顶 + 理解胶囊逐行顺下来（全量显示，不截断）。"""
         und = und or {}
         fields = {
@@ -1376,7 +1377,7 @@ class App:
             "alt": str(und.get("alt", "") or "").strip(),
         }
         pinfo = (product_info or "").strip()
-        if not any(fields.values()) and not pinfo and not image_url:
+        if not any(fields.values()) and not pinfo and not image_url and not price:
             self._show_und_placeholder()
             return
         for w in self._und_inner.winfo_children():
@@ -1436,6 +1437,9 @@ class App:
         # 详情页原始尺寸（如 9 x 1 x 0.8 英寸）→ 自动换算成厘米
         if dimensions:
             field_row("详情页尺寸", self._dimensions_with_cm(dimensions), "#a95518")
+        # 页面标价（用户要求：价格也要显示）
+        if price:
+            field_row("页面标价", price, "#a95518")
         field_row("用在哪里", fields["where"], C_UND_ACC)
         field_row("还能用在", fields["more"], C_UND_ACC)
         field_row("选品建议", fields["advice"], C_SUCCESS)
@@ -1641,10 +1645,12 @@ class App:
                 win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
                 win32clipboard.CloseClipboard()
             else:
-                self._copy_to_clipboard(url)
+                self._copy_to_clipboard(url, note="")
                 self._flash_status("本平台不支持图片复制，已复制链接")
+                self._copy_toast("✓ 已复制图片链接")
                 return
             self._flash_status("已复制首图图片")
+            self._copy_toast("✓ 已复制首图")
         except Exception as e:
             self.log.warning(f"复制图片失败: {e}")
             self._flash_status("图片复制失败，可点『复制图链』", color="#c0392b")
@@ -1812,12 +1818,47 @@ class App:
         self._copy_to_clipboard(", ".join(self._all_keywords))
         self._flash_status(f"已复制全部 {len(self._all_keywords)} 个关键词")
 
-    def _copy_to_clipboard(self, s: str):
-        """复制到剪贴板（用户真实电脑需要 update_idletasks 落盘；沙箱会卡所以用容错包装）"""
+    def _copy_to_clipboard(self, s: str, note: str = "✓ 已复制"):
+        """复制到剪贴板（用户真实电脑需要 update_idletasks 落盘；沙箱会卡所以用容错包装）。
+
+        note 非空时在窗口底部弹"已复制"提示条（用户要求：复制必须有反馈）。
+        """
         try:
             self.root.clipboard_clear()
             self.root.clipboard_append(s)
             self.root.update_idletasks()  # 让剪贴板内容真正写入系统剪贴板
+        except Exception:
+            pass
+        if note:
+            self._copy_toast(note)
+
+    def _copy_toast(self, msg: str = "✓ 已复制"):
+        """窗口底部居中的浮动提示条，1.4 秒后自动消失（不打断操作）。"""
+        try:
+            w = getattr(self, "_copy_toast_win", None)
+            if w is None or not w.winfo_exists():
+                w = tk.Toplevel(self.root)
+                w.overrideredirect(True)          # 无边框
+                w.attributes("-topmost", True)
+                lbl = tk.Label(w, text=msg, bg="#2e7d4f", fg="#ffffff",
+                               font=_FONTS.f["ui"], padx=16, pady=8)
+                lbl.pack()
+                self._copy_toast_win = w
+                self._copy_toast_lbl = lbl
+            else:
+                self._copy_toast_lbl.configure(text=msg)
+            self.root.update_idletasks()
+            tw = max(120, w.winfo_reqwidth())
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - tw) // 2
+            y = self.root.winfo_rooty() + self.root.winfo_height() - 78
+            w.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+            w.deiconify()
+            w.lift()
+            after_id = getattr(self, "_copy_toast_after", None)
+            if after_id:
+                try: self.root.after_cancel(after_id)
+                except Exception: pass
+            self._copy_toast_after = self.root.after(1400, w.withdraw)
         except Exception:
             pass
 
@@ -1849,11 +1890,11 @@ class App:
         def worker():
             try:
                 if kind == "translate":
-                    # payload 兼容：纯标题字符串 / (标题, 产品介绍, 首图URL)
+                    # payload 兼容：纯标题字符串 / (标题, 产品介绍, 首图URL, 尺寸, 标价)
                     if isinstance(payload, tuple):
-                        title, pinfo, img_url, dims = (tuple(payload) + ("", "", "", ""))[:4]
+                        title, pinfo, img_url, dims, price = (tuple(payload) + ("", "", "", "", ""))[:5]
                     else:
-                        title, pinfo, img_url, dims = payload, "", "", ""
+                        title, pinfo, img_url, dims, price = payload, "", "", "", ""
                     # 纯标题没有首图：按标题搜一次 Amazon 取主图（铁律：单请求，被拦即放弃）
                     if not img_url and title:
                         try:
@@ -1862,12 +1903,13 @@ class App:
                             img_url = ""
                     result, kws, kw_zh, und, engine = self._do_translate(title, pinfo)
                     self._job_q.put(("done_translate", (
-                        seq, result, kws, kw_zh, und, (title, pinfo, img_url, dims), engine)))
+                        seq, result, kws, kw_zh, und,
+                        (title, pinfo, img_url, dims, price), engine)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
-                    # 链接 → 抓标题 + 产品介绍 + 首图 URL
-                    title, pinfo, img_url, dims = fetch_product(payload)
-                    self._job_q.put(("done_fetch", (seq, title, pinfo, img_url, dims)))
+                    # 链接 → 抓标题 + 产品介绍 + 首图 URL + 尺寸 + 标价
+                    title, pinfo, img_url, dims, price = fetch_product(payload)
+                    self._job_q.put(("done_fetch", (seq, title, pinfo, img_url, dims, price)))
                     # fetch 成功故意不 put idle：由 done_fetch 处理器启动 translate，translate 完成才统一 idle
             except Exception as e:
                 self.log.warning("job[%s#%d] 异常: %s: %s", kind, seq, type(e).__name__, e)
@@ -1994,15 +2036,18 @@ class App:
             # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
             self._render_keywords(kws, engine, kw_zh)
             payload = src_payload if isinstance(src_payload, tuple) else (str(src_payload), "", "")
-            title, pinfo, img_url, dims = (tuple(payload) + ("", "", "", ""))[:4]
-            self._render_understanding(und, product_info=pinfo, image_url=str(img_url or ""))
+            title, pinfo, img_url, dims, price = (tuple(payload) + ("", "", "", "", ""))[:5]
+            self._render_understanding(und, product_info=pinfo,
+                                       image_url=str(img_url or ""),
+                                       dimensions=str(dims or ""), price=str(price or ""))
             self._flash_status(f"完成 · {engine}")
         elif kind == "done_fetch":
-            # data 是解包后的 (title, pinfo, img_url) —— 取字符串本身，别把元组塞进 Text
+            # data 是解包后的 (title, pinfo, img_url, dims, price) —— 取字符串本身，别把元组塞进 Text
             title = str(data[0]) if data else ""
             pinfo = str(data[1]) if len(data) > 1 else ""
             img_url = str(data[2]) if len(data) > 2 else ""
             dims = str(data[3]) if len(data) > 3 else ""
+            price = str(data[4]) if len(data) > 4 else ""
             self.input_text.delete("1.0", "end")
             self.input_text._placeholder_on = False
             self.input_text.insert("1.0", title)
@@ -2010,7 +2055,7 @@ class App:
             self._auto_last = title
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
-            self._submit_job("translate", (title, pinfo, img_url, dims))
+            self._submit_job("translate", (title, pinfo, img_url, dims, price))
         elif kind == "update_found":
             self._show_update_banner(data)
         elif kind == "update_none":

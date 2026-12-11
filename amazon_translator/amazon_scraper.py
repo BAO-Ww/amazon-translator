@@ -291,28 +291,57 @@ _INFO_NOISE_RE = re.compile(
 _INFO_MAX_CHARS = 1200  # 喂给大模型的介绍上限（免费模型上下文有限，取最前面的要点）
 
 
-def _extract_dimensions(soup) -> str:
-    """抓详情页『产品尺寸 / Product Dimensions』，如 9 x 1 x 0.8 英寸。"""
+_DIMS_TEXT_RE = re.compile(
+    r'(\d+(?:\.\d+)?)\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(?:x|×)\s*(\d+(?:\.\d+)?)'
+    r'\s*(英寸|inches|in\b|centimeters|cm\b|毫米|mm\b)',
+    re.I)
+
+
+def _extract_dimensions(soup, html: str = "") -> str:
+    """抓详情页『产品尺寸 / Product Dimensions / 商品尺寸』，如 16.93 x 4.33 x 4.33 英寸。
+
+    v2.12.11：新版详情页把尺寸放在「测量 / Measurement」折叠区（商品尺寸行），
+    旧逻辑只扫 techSpec/keyvalue/detailBullets 会漏 → 三层兜：
+    ① 全部表格的键值行（键含 尺寸/dimension/size）
+    ② detailBullets 列表
+    ③ 整页正则兜底（三段数字 x 英寸/厘米）
+    """
+    # ① 全部表格键值行（覆盖新旧两版详情结构）
     try:
-        # 技术细节表：#productDetails_techSpec_section_1 / detailBullets_feature_div
-        for table in soup.select("table.a-keyvalue, #productDetails_techSpec_section_1"):
+        for table in soup.find_all("table"):
             for tr in table.select("tr"):
                 cells = tr.find_all(["th", "td"])
                 if len(cells) < 2:
                     continue
                 key = cells[0].get_text(" ", strip=True).lower()
                 val = cells[1].get_text(" ", strip=True)
-                if ("尺寸" in key or "dimension" in key) and val:
+                if ("尺寸" in key or "dimension" in key or
+                        key in ("size", "item size", "product size")) and val:
                     return val
-        # detail bullets
+    except Exception:
+        pass
+    # ② detail bullets
+    try:
         for li in soup.select("#detailBullets_feature_div li"):
             txt = li.get_text(" ", strip=True)
             if "尺寸" in txt or "dimension" in txt.lower():
                 m = re.search(r"[:：]\s*(.+)", txt)
                 if m:
                     return m.group(1).strip()
+        # 新版「测量」区有时不是表格而是 dl/行容器
+        for div in soup.select('[class*="detailBullets"], [id*="productDetails"]'):
+            txt = div.get_text(" ", strip=True)
+            if ("尺寸" in txt or "dimensions" in txt.lower()) and len(txt) < 400:
+                m = _DIMS_TEXT_RE.search(txt)
+                if m:
+                    return m.group(0).strip()
     except Exception:
         pass
+    # ③ 整页正则兜底：形如 16.93 x 4.33 x 4.33 英寸 / 9 x 1 x 0.8 in
+    if html:
+        m = _DIMS_TEXT_RE.search(html)
+        if m:
+            return m.group(0).strip()
     return ""
 
 
@@ -458,13 +487,50 @@ def _extract_image(soup, html: str = "") -> str:
     return ""
 
 
-def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, str, str]:
-    """抓产品标题 + 介绍 + 首图 URL + 产品尺寸，返回 (title, info, image_url, dimensions)。
+def _extract_price(soup, html: str = "") -> str:
+    """抓详情页标价，如 $29.99 / ¥188.00（用户要求：价格也要显示）。
 
+    三层兜：买盒价格选择器 → 页面 JSON displayAmount → priceAmount 数字。
+    """
+    for sel in (
+        "#corePrice_feature_div .a-offscreen",       # 主买盒价格（最普遍）
+        "#apex_desktop .a-price .a-offscreen",
+        "#corePriceDisplay_desktop_feature_div .a-offscreen",
+        "#priceblock_ourprice",                       # 旧版
+        "#price_inside_buybox",
+        "#newBuyBoxPrice",
+        "#buyNewSection .a-offscreen",
+        "span.a-price .a-offscreen",                  # 通用兜底
+    ):
+        try:
+            el = soup.select_one(sel)
+        except Exception:
+            el = None
+        if el:
+            t = el.get_text(strip=True)
+            if t and re.search(r"\d", t):
+                return t
+    if html:
+        # 页面内嵌 JSON：displayAmount 带 currency 前缀（最准）
+        m = re.search(r'"displayAmount"\s*:\s*"([^"]*?\d[^"]*?)"', html)
+        if m:
+            return m.group(1)
+        m = re.search(r'"priceAmount"\s*:\s*([\d.]+)', html)
+        if m:
+            cur = re.search(r'"currencySymbol"\s*:\s*"([^"]+)"', html)
+            return (cur.group(1) if cur else "$") + m.group(1)
+    return ""
+
+
+def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, str, str, str]:
+    """抓产品标题 + 介绍 + 首图 URL + 产品尺寸 + 标价。
+
+    返回 (title, info, image_url, dimensions, price)。
     info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回空串
     ——标题照样能翻，只是模型少一份参考材料。
 
     v2.12.10：改用真实浏览器内核加载（反爬免疫），requests 仅作后备。
+    v2.12.11：新增 price（页面标价）。
     """
     html, engine = _get_page_html(url_or_asin, timeout)
     soup = BeautifulSoup(html, "lxml")
@@ -474,7 +540,8 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
             "Amazon 页面未识别到产品标题，建议手动粘贴原标题"
         )
     image_url = _extract_image(soup, html)
-    dimensions = _extract_dimensions(soup)
+    dimensions = _extract_dimensions(soup, html)
+    price = _extract_price(soup, html)
 
     parts: list[str] = []
 
@@ -506,10 +573,10 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
     info = "\n".join(parts)
     if len(info) > _INFO_MAX_CHARS:
         info = info[:_INFO_MAX_CHARS] + "…"
-    return title, info, image_url, dimensions
+    return title, info, image_url, dimensions, price
 
 
 def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:
     """只抓标题（兼容旧调用）。"""
-    title, _, _, _ = fetch_product(url_or_asin, timeout)
+    title, _, _, _, _ = fetch_product(url_or_asin, timeout)
     return title
