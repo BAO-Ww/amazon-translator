@@ -488,10 +488,14 @@ def _extract_image(soup, html: str = "") -> str:
 
 
 def _extract_price(soup, html: str = "") -> str:
-    """抓详情页标价，如 $29.99 / ¥188.00（用户要求：价格也要显示）。
+    """抓详情页标价；v2.12.16 只返回数字本身（如 29.99），不带 $/¥/人民币换算。
 
     三层兜：买盒价格选择器 → 页面 JSON displayAmount → priceAmount 数字。
     """
+    def _num(t: str) -> str:
+        m = re.search(r"(\d[\d,]*(?:\.\d+)?)", str(t or ""))
+        return m.group(1).replace(",", "") if m else ""
+
     for sel in (
         "#corePrice_feature_div .a-offscreen",       # 主买盒价格（最普遍）
         "#apex_desktop .a-price .a-offscreen",
@@ -507,18 +511,17 @@ def _extract_price(soup, html: str = "") -> str:
         except Exception:
             el = None
         if el:
-            t = el.get_text(strip=True)
-            if t and re.search(r"\d", t):
-                return t
+            v = _num(el.get_text(strip=True))
+            if v:
+                return v
     if html:
         # 页面内嵌 JSON：displayAmount 带 currency 前缀（最准）
         m = re.search(r'"displayAmount"\s*:\s*"([^"]*?\d[^"]*?)"', html)
         if m:
-            return m.group(1)
+            return _num(m.group(1))
         m = re.search(r'"priceAmount"\s*:\s*([\d.]+)', html)
         if m:
-            cur = re.search(r'"currencySymbol"\s*:\s*"([^"]+)"', html)
-            return (cur.group(1) if cur else "$") + m.group(1)
+            return _num(m.group(1))
     return ""
 
 

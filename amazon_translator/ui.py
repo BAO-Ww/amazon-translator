@@ -441,6 +441,7 @@ class App:
         self._all_keywords: list[str] = []
         self._tier_pills: dict = {}   # tier -> [Pill]（当前已布局的胶囊）
         self._tier_chips: dict = {}   # tier -> [(display, fg, kw)] 胶囊规格（reflow 两遍法用）
+        self._reflow_widths: dict = {}  # tier -> 上次排布可用宽（防重复重排）
         self._status_clear_after = None
         self._update_available = None  # 新版本号（有值时状态栏可点击下载安装包）
         self._update_downloading = False  # 下载中标志：防重复点击
@@ -772,6 +773,10 @@ class App:
         self._kw_canvas.bind(
             "<Configure>",
             lambda e: self._kw_canvas.itemconfigure("grid", width=e.width))
+        # v2.12.16：重排只跟"列宽真正变化"走。旧版把 group_box 的 <Configure>
+        # 绑到 _schedule_reflow，而 _reflow_tier 自己销毁重建子胶囊又触发
+        # Configure → 自激循环（日志实测每秒 30 次），主线程被反复打断。
+        self._kw_canvas.bind("<Configure>", lambda e: self._schedule_reflow(), add="+")
         self._kw_grid.columnconfigure(0, weight=1)
 
         def _on_kw_wheel(e):
@@ -851,7 +856,8 @@ class App:
                 padx=6, pady=4,
             )
             group_box.pack(fill="both", expand=True, pady=(5, 0))
-            group_box.bind("<Configure>", lambda e: self._schedule_reflow())
+            # 不再给 group_box 绑 Configure：重排会重建子控件并再次触发 Configure，
+            # 形成自激风暴（详见上方 _kw_canvas 绑定处注释）。
             self.kw_chips[tier] = group_box
 
         # ---- 毛利率试算卡（v2.12.12）：不进 kw_chips（控件常驻，查询不清空）----
@@ -947,11 +953,12 @@ class App:
                           fg="#c0392b")
             return
         color = C_SUCCESS if res["margin_pct"] >= 0 else "#c0392b"
+        # v2.12.16：结果行不再显示 ¥ 换算，也不堆货币符号，只给数字
         lbl.configure(
             text=(f"毛利率 {res['margin_pct']:.1f}%   ·   每件毛利 "
-                  f"${res['profit']:.2f}（¥{res['profit_cny']:.1f}）   ·   "
-                  f"佣金 ${res['commission']:.2f} + FBA + 折算成本 "
-                  f"${res['cost_usd']:.2f}"),
+                  f"{res['profit']:.2f}   ·   "
+                  f"佣金 {res['commission']:.2f} + FBA + 折算成本 "
+                  f"{res['cost_usd']:.2f}"),
             fg=color)
 
     def _auto_fill_margin_price(self, price_text):
@@ -1000,10 +1007,11 @@ class App:
         parts = [f"卖家精灵毛利率 {profit:.1f}%"]
         if data.get("estimated"):
             parts.append("匹配商品估算")
+        # v2.12.16：价格只给数字，不加货币符号、不换算人民币
         if price is not None:
-            parts.append(f"标价 ${float(price):.2f}")
+            parts.append(f"标价 {float(price):.2f}")
         if fba is not None:
-            parts.append(f"FBA费 ${float(fba):.2f}")
+            parts.append(f"FBA费 {float(fba):.2f}")
         if units:
             parts.append(f"月销 {int(units):,}")
         lbl.configure(text="   ·   ".join(parts),
@@ -1602,7 +1610,8 @@ class App:
             pass
         _FONTS.set_scale(scale)
         Pill.refresh_all()
-        # 字号变了胶囊宽度也变：关键词区重新流式换行
+        # 字号变了胶囊宽度也变：关键词区强制重新流式换行
+        self._reflow_widths = {}
         self._reflow_all()
         self._flash_status(f"字体已切换（{scale:.0%}）")
 
@@ -1767,7 +1776,8 @@ class App:
             "alt": str(und.get("alt", "") or "").strip(),
         }
         pinfo = (product_info or "").strip()
-        if not any(fields.values()) and not pinfo and not image_url and not price:
+        if (not any(fields.values()) and not pinfo and not image_url
+                and not price and not dimensions):
             self._show_und_placeholder()
             return
         for w in self._und_inner.winfo_children():
@@ -1785,32 +1795,54 @@ class App:
         if inner_w < 200:
             inner_w = C_UND_W - 40
 
-        # ---- 首图（独立小卡；点击复制图片链接）----
+        # ---- 顶部一行：首图（左，尺寸保持原样）+ 产品介绍（右）----
+        # v2.12.16：按用户要求把产品介绍挪到图片右边，不再堆在理解字段下面。
         self._und_image_ref = None  # 防 GC
         self._und_image_url = (image_url or "").strip()
-        img_card = self._und_mini_card(body)
-        img_holder = tk.Frame(img_card, bg=C_CARD)
-        img_holder.pack(fill="x")
+        top_card = self._und_mini_card(body)
+        top_row = tk.Frame(top_card, bg=C_CARD)
+        top_row.pack(fill="x")
+
+        img_holder = tk.Frame(top_row, bg=C_CARD, width=180)
+        img_holder.pack(side="left", anchor="n")
+        img_holder.pack_propagate(False)
         self._und_click_after = None  # 单击延迟复制定时器（双击时取消）
         if self._und_image_url:
-            # 小图（用户令：图片不用那么大）
             photo = self._load_web_image(self._und_image_url, size=(180, 180))
             if photo:
                 self._und_image_ref = photo
                 lbl = tk.Label(img_holder, image=photo, bg=C_CARD, cursor="hand2")
-                lbl.pack(pady=(0, 2))
+                lbl.pack(anchor="w")
                 # 单击=复制图片（延迟 260ms），双击=看大图（取消单击）
                 lbl.bind("<Button-1>", self._on_und_image_click)
                 lbl.bind("<Double-Button-1>", self._on_und_image_double)
                 lbl.bind("<MouseWheel>", self._und_wheel, add="+")
             else:
-                tk.Label(img_holder, text="首图加载失败（点我重试）", bg=C_CARD, fg=C_SUB,
-                         font=_FONTS.f["sub"], cursor="hand2").pack()
+                tk.Label(img_holder, text="首图加载失败\n（点我重试）", bg=C_CARD,
+                         fg=C_SUB, font=_FONTS.f["sub"], cursor="hand2",
+                         width=18).pack(anchor="w")
         else:
             tk.Label(img_holder, text="无首图", bg=C_CARD, fg=C_SUB,
-                     font=_FONTS.f["sub"]).pack()
+                     font=_FONTS.f["sub"], width=18, height=10).pack(anchor="w")
 
-        # ---- 理解字段：每卡同介绍卡排法——标签独占一行，内容在下面接着排 ----
+        intro_holder = tk.Frame(top_row, bg=C_CARD)
+        intro_holder.pack(side="left", fill="both", expand=True, padx=(10, 0))
+        Pill(intro_holder, "产品介绍", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
+             padx=8, pady=2).widget.pack(side="top", anchor="w")
+        intro_zh = str(und.get("intro_zh", "") or "").strip()
+        if intro_zh:
+            lines = [ln.strip().lstrip("· ").strip() for ln in intro_zh.split("\n") if ln.strip()]
+        else:
+            lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
+        if lines:
+            self._plain_text(intro_holder, "；".join(lines),
+                             wrap_px=inner_w - 210, pady=(6, 0), side="top")
+        else:
+            tk.Label(intro_holder, text="（该页面未抓到产品介绍）", bg=C_CARD,
+                     fg=C_PLACE, font=_FONTS.f["sub"],
+                     anchor="w", justify="left").pack(side="top", anchor="w", pady=(6, 0))
+
+        # ---- 理解字段：标签独占一行，内容在下面接着排 ----
         def field_row(label, text, fg):
             text = (text or "").strip()
             if not text:
@@ -1823,34 +1855,22 @@ class App:
 
         field_row("是什么", fields["what"], C_UND_ACC)
         field_row("干什么用", fields["use"], C_UND_ACC)
-        field_row("尺寸大小", fields["size"], "#a95518")
-        # 详情页原始尺寸（如 9 x 1 x 0.8 英寸）→ 自动换算成厘米
-        if dimensions:
-            field_row("详情页尺寸", self._dimensions_with_cm(dimensions), "#a95518")
-        # 页面标价（用户要求：价格也要显示）
+        # 尺寸：v2.12.16 只显示一个——详情页尺寸，且只换算成厘米。
+        # 不再显示大模型给的 size（可能是英寸/估算值），也不再双份展示。
+        dim_text = self._dimensions_only_cm(dimensions) if dimensions else ""
+        if not dim_text:
+            dim_text = self._dimensions_only_cm(fields["size"])
+        if dim_text:
+            field_row("尺寸大小", dim_text, "#a95518")
+        # 页面标价：用户要求只要数字，不要货币符号/人民币换算/多余文字
         if price:
-            field_row("页面标价", price, "#a95518")
+            price_num = self._only_number(price)
+            if price_num:
+                field_row("页面标价", price_num, "#a95518")
         field_row("用在哪里", fields["where"], C_UND_ACC)
         field_row("还能用在", fields["more"], C_UND_ACC)
         field_row("选品建议", fields["advice"], C_SUCCESS)
         field_row("替代品", fields["alt"], C_UND_ACC)
-
-        # ---- 产品介绍：独立小卡，逐条纯文字（点击复制整条，全量显示）----
-        if pinfo:
-            intro_card = self._und_mini_card(body)
-            head_row = tk.Frame(intro_card, bg=C_CARD)
-            head_row.pack(fill="x")
-            Pill(head_row, "产品介绍", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
-                 padx=8, pady=2).widget.pack(side="left", padx=(0, 8))
-            intro_zh = str(und.get("intro_zh", "") or "").strip()
-            if intro_zh:
-                # 介绍必须中文：优先用大模型翻好的中文（逐条一行）
-                lines = [ln.strip().lstrip("· ").strip() for ln in intro_zh.split("\n") if ln.strip()]
-            else:
-                lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
-            # 字接着排：多条目连成一段连续文字，只在撞到卡宽才折行
-            self._plain_text(intro_card, "；".join(lines),
-                             wrap_px=inner_w - 32, pady=(6, 0), side="top")
 
         # 回到顶部（新一轮结果从图片开始看）
         try:
@@ -1940,7 +1960,7 @@ class App:
 
     @staticmethod
     def _dimensions_with_cm(text: str) -> str:
-        """详情页尺寸英寸→厘米：9 x 1 x 0.8 英寸 → 9 x 1 x 0.8 英寸（约22.9 x 2.5 x 2.0厘米）。"""
+        """旧版：英寸后面追加括号厘米。v2.12.16 起展示改用 _dimensions_only_cm。"""
         s = (text or "").strip()
         nums = re.findall(r"\d+(?:\.\d+)?", s)
         if not nums:
@@ -1949,6 +1969,26 @@ class App:
             cm = [round(float(n) * 2.54, 1) for n in nums[:4]]
             return s + "（约" + " x ".join(f"{c:g}" for c in cm) + "厘米）"
         return s
+
+    @staticmethod
+    def _only_number(text: str) -> str:
+        """只要数字：$9.99 / US$12.30 / ¥188 → '9.99' / '12.30' / '188'。"""
+        m = re.search(r"(\d[\d,]*(?:\.\d+)?)", str(text or ""))
+        return m.group(1).replace(",", "") if m else ""
+
+    @staticmethod
+    def _dimensions_only_cm(text: str) -> str:
+        """尺寸只显示一个、只用厘米：'16.93 x 4.33 x 4.33 英寸' → '43 x 11 x 11 厘米'。"""
+        s = (text or "").strip()
+        nums = re.findall(r"\d+(?:\.\d+)?", s)
+        if not nums:
+            return ""
+        vals = [float(n) for n in nums[:3]]
+        inch = ("英寸" in s or '"' in s
+                or re.search(r"\binches\b|\binch\b|\bin\b", s, re.I))
+        if inch:
+            vals = [v * 2.54 for v in vals]
+        return " x ".join(f"{v:.1f}".rstrip("0").rstrip(".") for v in vals) + " 厘米"
 
     def _load_web_image(self, url: str, size=(140, 140)):
         """下载首图并缩放为 PhotoImage（主线程调用，tk 图片对象需主线程创建）。"""
@@ -2266,10 +2306,69 @@ class App:
             except Exception:
                 pass
 
-        open_login_window(LOGIN_URL, "登录卖家精灵（登录成功后自动关闭）",
-                          login_url_marker=LOGIN_URL_MARKER,
-                          on_success=on_success,
-                          credentials=cred if auto else None)
+        # v2.12.16：新登录实现返回 True=内置内核已自动提交；False=已开系统浏览器，
+        # 需要弹确认框让用户登录完点"我已登录"。不再创建原生 NSWindow（崩溃根因）。
+        try:
+            submitted = open_login_window(
+                LOGIN_URL, "登录卖家精灵",
+                login_url_marker=LOGIN_URL_MARKER,
+                on_success=on_success,
+                credentials=cred if auto else None)
+        except Exception:
+            submitted = False
+        if not submitted:
+            self.root.after(150, self._show_manual_login_dialog)
+
+    def _show_manual_login_dialog(self):
+        """无保存账号：系统浏览器登录页已打开，确认后重查数据（纯 Tk，无原生窗）。"""
+        if getattr(self, "_ss_login_dlg", None) is not None:
+            try:
+                if self._ss_login_dlg.winfo_exists():
+                    self._ss_login_dlg.lift()
+                    return
+            except Exception:
+                pass
+        dlg = tk.Toplevel(self.root)
+        dlg.title("登录卖家精灵")
+        dlg.configure(bg=C_PAGE)
+        dlg.geometry("520x220")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        self._ss_login_dlg = dlg
+        card = _card(dlg, bd=1, padx=18, pady=16)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        tk.Label(card, text="请在刚打开的系统浏览器里登录卖家精灵",
+                 bg=C_CARD, fg=C_TEXT, font=_FONTS.f["head"]).pack(anchor="w")
+        tk.Label(card, text="登录完成后回到这里点「我已登录，继续刷新数据」。"
+                 "也可以在设置里保存账号密码，下次由内置内核自动登录（无需弹窗）。",
+                 bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+                 wraplength=460, justify="left").pack(anchor="w", pady=(8, 0))
+
+        def done():
+            try:
+                self._ss_login_dlg = None
+                dlg.destroy()
+            except Exception:
+                pass
+            self._clear_ss_alert()
+            self._requery_ss()
+            self._flash_status("卖家精灵已登录，数据已刷新", color=C_SUCCESS)
+
+        row = tk.Frame(card, bg=C_CARD)
+        row.pack(fill="x", pady=(16, 0))
+        Pill(row, "我已登录，继续", C_BRAND, "#ffffff", _FONTS.f["ui"],
+             on_click=done, padx=14, pady=6).widget.pack(side="left")
+
+        def open_settings():
+            try:
+                self._ss_login_dlg = None
+                dlg.destroy()
+            except Exception:
+                pass
+            self._open_settings()
+
+        Pill(row, "去设置保存账号", "#e9eef6", C_BRAND, _FONTS.f["ui"],
+             on_click=open_settings, padx=14, pady=6).widget.pack(side="left", padx=(10, 0))
 
     def _requery_ss(self):
         """登录成功后单独重查数据词 + 毛利率（不重跑翻译）。"""
@@ -2327,6 +2426,10 @@ class App:
             avail = 0
         if avail < 100:
             avail = 500  # 布局未就绪时的兜底
+        try:
+            self._reflow_widths[tier] = avail
+        except Exception:
+            self._reflow_widths = {tier: avail}
         # 清空旧内容（行容器 + 旧胶囊）
         for w in box.winfo_children():
             try:
@@ -2381,11 +2484,27 @@ class App:
         self._tier_pills[tier] = pills
         self._diag(f"reflow avail={avail} pills={len(pills)} box_w={box.winfo_width()}")
 
-    def _reflow_all(self):
-        """所有档重新流式布局（窗口缩放 / 字号变化 / 渲染后调用）。"""
+    def _reflow_all(self, force: bool = False):
+        """所有档重新流式布局（窗口缩放 / 字号变化 / 渲染后调用）。
+
+        v2.12.16：宽度未变且已有胶囊时直接跳过。重复渲染既浪费 CPU，
+        也是旧版自激风暴的放大器；字号切换走 force=True 强制重排。
+        """
         try:
             n = 0
+            widths = getattr(self, "_reflow_widths", {})
             for tier in list(self._tier_chips.keys()):
+                box = self.kw_chips.get(tier)
+                cur_w = 0
+                if box is not None:
+                    try:
+                        cur_w = box.winfo_width() - 14
+                    except Exception:
+                        cur_w = 0
+                if (not force and self._tier_pills.get(tier)
+                        and abs(cur_w - widths.get(tier, -9999)) < 4):
+                    n += len(self._tier_pills[tier])
+                    continue
                 self._reflow_tier(tier)
                 n += len(self._tier_pills.get(tier, []))
             self._diag(f"reflow_all ok pills={n}")

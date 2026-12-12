@@ -74,6 +74,8 @@ def is_transient_load_error(html: str) -> bool:
 
 _WK = {"wv": None}          # 进程级单例 WKWebView（cookie 跨请求复用，像真人续浏览）
 _PROXY = {"url": ""}        # Amazon 抓取代理（用户本机 FlClash/Clash 混合端口等）
+_WK_LOCK = threading.RLock()  # v2.12.16：串行化内核操作（登录 + 抓取并发会污染单例）
+
 
 
 def configure_proxy(proxy_url: str):
@@ -121,15 +123,14 @@ def _mac_prepare():
     ——所以在这里把本 app 的语言偏好设为 en-US（只写本 app 自己的偏好域，
     不动系统全局设置），并 synchronize 立即生效。必须在创建 webview 之前做。
     """
-    from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
     from Foundation import NSUserDefaults, NSMakeRect
     from WebKit import WKWebView
 
-    try:
-        app = NSApplication.sharedApplication()
-        app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)  # 无 Dock 图标
-    except Exception:
-        pass
+    # v2.12.16：删掉 setActivationPolicy_(Accessory)。
+    # 根因：粘贴链接 → 后台抓取调 _mac_prepare → 把进程切到 Accessory，
+    # macOS 随即隐藏 app 所有窗口 = 用户看到的"窗口消失"。
+    # 登录窗口又切回 Regular，两种策略来回翻转还引发 NSTimer 回调里
+    # 释放悬空 ObjC 对象 → SIGSEGV（3 份崩溃日志栈顶一致）。
     try:
         ud = NSUserDefaults.standardUserDefaults()
         cur = ud.arrayForKey_("AppleLanguages")
@@ -307,6 +308,11 @@ def _mac_call_later(fn, delay: float):
 
 def _mac_fetch(url: str, timeout: float = 45.0) -> str:
     """macOS：主线程直取；工作线程派发主线程后等待。失败返回空串。"""
+    with _WK_LOCK:
+        return _mac_fetch_locked(url, timeout)
+
+
+def _mac_fetch_locked(url: str, timeout: float = 45.0) -> str:
     if threading.current_thread() is threading.main_thread():
         box: dict = {}
         done = threading.Event()
@@ -398,34 +404,39 @@ def webview_eval_on(url: str, js: str, timeout: float = 30.0,
     fetch(..., credentials:'include') 自动带 cookie，等价于真人在网页上点查询。
     """
     if sys.platform == "darwin":
-        box: dict = {}
-        done = threading.Event()
-        try:
-            if threading.current_thread() is threading.main_thread():
-                wv = _mac_prepare()
-                _mac_eval_on_page(wv, url, js, timeout, settle, box, done,
-                                  on_main=True)
-            else:
-                from PyObjCTools import AppHelper
-
-                def start():
-                    try:
-                        wv = _mac_prepare()
-                        _mac_eval_on_page(wv, url, js, timeout, settle, box,
-                                          done, on_main=False)
-                    except Exception as e:
-                        box["out"] = ""
-                        box["err"] = e
-                        done.set()
-
-                AppHelper.callAfter(start)
-                done.wait(timeout + 20)
-            return box.get("out", "") if isinstance(box.get("out"), str) else ""
-        except Exception:
-            return ""
+        with _WK_LOCK:
+            return _mac_eval_on_locked(url, js, timeout, settle)
     if sys.platform == "win32":
         return _win_eval_on(url, js, timeout, settle)
     return ""
+
+
+def _mac_eval_on_locked(url: str, js: str, timeout: float, settle: float) -> str:
+    box: dict = {}
+    done = threading.Event()
+    try:
+        if threading.current_thread() is threading.main_thread():
+            wv = _mac_prepare()
+            _mac_eval_on_page(wv, url, js, timeout, settle, box, done,
+                              on_main=True)
+        else:
+            from PyObjCTools import AppHelper
+
+            def start():
+                try:
+                    wv = _mac_prepare()
+                    _mac_eval_on_page(wv, url, js, timeout, settle, box,
+                                      done, on_main=False)
+                except Exception as e:
+                    box["out"] = ""
+                    box["err"] = e
+                    done.set()
+
+            AppHelper.callAfter(start)
+            done.wait(timeout + 20)
+        return box.get("out", "") if isinstance(box.get("out"), str) else ""
+    except Exception:
+        return ""
 
 
 def _win_eval_on(url: str, js: str, timeout: float, settle: float) -> str:
@@ -473,31 +484,47 @@ def _win_eval_on(url: str, js: str, timeout: float, settle: float) -> str:
     return box.get("out", "") if isinstance(box.get("out"), str) else ""
 
 
-# ----------------------------------------------------- 可见登录窗口（macOS）----
-# 卖家精灵等站点需要登录才有数据：弹一个真实内核的可见窗口让用户登录一次，
-# cookie 落进默认 persistent DataStore（与抓取单例共享），之后接口调用直接可用。
-
-_LOGIN_WIN = {"win": None, "wv": None}
+# ------------------------------------------------ 卖家精灵登录（安全路径）----
+# v2.12.16：彻底删除原生 NSWindow 登录窗。
+# 崩溃证据（3 份 .ips 栈顶完全一致）：
+#   objc_release → autoreleasePoolPop → CFRunLoop NSTimer 回调 → Tk 主循环
+# 来自旧登录窗的 AppHelper.callLater 轮询链 + 关窗后悬空的 WKWebView 引用；
+# 同时 setActivationPolicy_(Regular/Accessory) 来回翻转导致窗口消失。
+# 新方案：有保存账号 → 用单例隐藏内核自动填表提交（无窗口、无轮询链）；
+#         无账号 → 系统浏览器打开登录页，UI 弹确认框由用户点"我已登录"。
 
 
 def open_login_window(url: str, title: str = "登录",
                       login_url_marker: str = "/w/user/login",
                       on_success=None, timeout: int = 600,
-                      credentials: dict | None = None):
-    """macOS：打开可见登录窗口，成功登录（URL 离开登录页）时自动关窗并回调。
+                      credentials: dict | None = None) -> bool:
+    """返回 True = 已用内置内核自动提交登录；False = 已用系统浏览器打开，需用户确认。"""
+    if credentials and credentials.get("email") and credentials.get("password"):
+        def worker():
+            ok = False
+            try:
+                out = webview_eval_on(
+                    url,
+                    _js_fill_login(credentials.get("email", ""),
+                                   credentials.get("password", "")),
+                    timeout=min(40, timeout), settle=2.0)
+                ok = "submitted" in str(out or "")
+            except Exception:
+                ok = False
+            if ok and on_success:
+                try:
+                    on_success()
+                except Exception:
+                    pass
 
-    credentials={"email","password"} 时自动填入并提交表单（本机保存的账号）。
-    on_success 在主线程被调用。非 macOS 平台仅打开窗口（pywebview），
-    登录成功与否由用户自己重试判断。
-    """
-    if sys.platform == "darwin":
-        _mac_open_login_window(url, title, login_url_marker, on_success,
-                               timeout, credentials)
-        return
-    if sys.platform == "win32":
-        import threading as _th
-        _th.Thread(target=_win_eval_on, args=(url, "window.__ss_result=1;",
-                                              1, 0.5), daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+    try:
+        import webbrowser
+        webbrowser.open(url)
+    except Exception:
+        pass
+    return False
 
 
 def _js_fill_login(email: str, password: str) -> str:
@@ -529,92 +556,6 @@ def _js_fill_login(email: str, password: str) -> str:
   return 'submitted';
 }})()
 """
-
-
-def _mac_open_login_window(url: str, title: str, marker: str,
-                           on_success, timeout: int, credentials=None):
-    from PyObjCTools import AppHelper
-
-    def start():
-        try:
-            from AppKit import (NSApplication, NSWindow,
-                                NSApplicationActivationPolicyRegular,
-                                NSBackingStoreBuffered, NSTitledWindowMask)
-            from Foundation import NSMakeRect, NSURL, NSURLRequest
-            from WebKit import WKWebView
-
-            app = NSApplication.sharedApplication()
-            app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
-            frame = NSMakeRect(0, 0, 520, 720)
-            wv = WKWebView.alloc().initWithFrame_(frame)  # 默认共享 cookie 库
-            win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-                frame, NSTitledWindowMask, NSBackingStoreBuffered, False)
-            win.setTitle_(title)
-            win.setContentView_(wv)
-            win.center()
-            win.makeKeyAndOrderFront_(None)
-            app.activateIgnoringOtherApps_(True)
-            wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
-            _LOGIN_WIN["win"] = win
-            _LOGIN_WIN["wv"] = wv
-            _LOGIN_WIN["success_cb"] = on_success
-
-            state = {"t0": time.time(), "filled": False}
-
-            def poll():
-                w = _LOGIN_WIN.get("win")
-                v = _LOGIN_WIN.get("wv")
-                if w is None:
-                    return
-                if time.time() - state["t0"] > timeout:
-                    _close_login_window()
-                    return
-                try:
-                    cur = str(v.URL().absoluteString() or "")
-                except Exception:
-                    cur = ""
-                if cur and "sellersprite.com" in cur and marker not in cur:
-                    cb = _LOGIN_WIN.get("success_cb")
-                    _close_login_window()
-                    if cb:
-                        try:
-                            cb()
-                        except Exception:
-                            pass
-                    return
-                # 有保存的账号 → 页面表单就绪后自动填入并提交（只做一次）
-                if (credentials and not state["filled"]
-                        and cur and marker in cur):
-                    def _done(result):
-                        try:
-                            if result and "submitted" in str(result):
-                                state["filled"] = True
-                        except Exception:
-                            pass
-
-                    v.evaluateJavaScript_completionHandler_(
-                        _js_fill_login(credentials.get("email", ""),
-                                       credentials.get("password", "")),
-                        _done)
-                _mac_call_later(poll, 1.0)
-
-            _mac_call_later(poll, 1.5)
-        except Exception:
-            pass
-
-    AppHelper.callAfter(start)
-
-
-def _close_login_window():
-    try:
-        w = _LOGIN_WIN.get("win")
-        if w is not None:
-            w.orderOut_(None)
-            w.close()
-    except Exception:
-        pass
-    _LOGIN_WIN["win"] = None
-    _LOGIN_WIN["wv"] = None
 
 
 def _do_fetch(url: str, timeout: float) -> str:
