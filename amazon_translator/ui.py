@@ -2296,15 +2296,7 @@ class App:
         except Exception:
             pass
 
-        def on_success():
-            # 主线程回调 → 回 Tk 主循环排队：清告警 + 重查
-            try:
-                self.root.after(100, self._clear_ss_alert)
-                self.root.after(200, self._requery_ss)
-                self.root.after(200, lambda: self._flash_status(
-                    "卖家精灵已登录，数据已刷新", color=C_SUCCESS))
-            except Exception:
-                pass
+        on_success = self._on_ss_login_success
 
         # v2.12.16：新登录实现返回 True=内置内核已自动提交；False=已开系统浏览器，
         # 需要弹确认框让用户登录完点"我已登录"。不再创建原生 NSWindow（崩溃根因）。
@@ -2319,8 +2311,18 @@ class App:
         if not submitted:
             self.root.after(150, self._show_manual_login_dialog)
 
+    def _on_ss_login_success(self):
+        """登录成功回调（可能在 worker 线程）：回 Tk 主循环清告警并重查。"""
+        try:
+            self.root.after(100, self._clear_ss_alert)
+            self.root.after(200, self._requery_ss)
+            self.root.after(200, lambda: self._flash_status(
+                "卖家精灵已登录，数据已刷新", color=C_SUCCESS))
+        except Exception:
+            pass
+
     def _show_manual_login_dialog(self):
-        """无保存账号：系统浏览器登录页已打开，确认后重查数据（纯 Tk，无原生窗）。"""
+        """无保存账号：纯 Tk 输入账号密码，交给内置隐藏内核登录（无原生窗、无崩溃）。"""
         if getattr(self, "_ss_login_dlg", None) is not None:
             try:
                 if self._ss_login_dlg.winfo_exists():
@@ -2331,44 +2333,75 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title("登录卖家精灵")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("520x220")
+        dlg.geometry("520x280")
         dlg.resizable(False, False)
         dlg.transient(self.root)
         self._ss_login_dlg = dlg
         card = _card(dlg, bd=1, padx=18, pady=16)
         card.pack(fill="both", expand=True, padx=14, pady=14)
-        tk.Label(card, text="请在刚打开的系统浏览器里登录卖家精灵",
+        tk.Label(card, text="登录卖家精灵（账号密码只用于本机内置浏览器登录）",
                  bg=C_CARD, fg=C_TEXT, font=_FONTS.f["head"]).pack(anchor="w")
-        tk.Label(card, text="登录完成后回到这里点「我已登录，继续刷新数据」。"
-                 "也可以在设置里保存账号密码，下次由内置内核自动登录（无需弹窗）。",
+        tk.Label(card, text="登录在软件的隐藏内核里完成，登录后数据词/毛利率即可自动读取。",
                  bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
-                 wraplength=460, justify="left").pack(anchor="w", pady=(8, 0))
+                 wraplength=460, justify="left").pack(anchor="w", pady=(4, 10))
 
-        def done():
+        row1 = tk.Frame(card, bg=C_CARD)
+        row1.pack(fill="x")
+        tk.Label(row1, text="账号", bg=C_CARD, fg=C_SUB,
+                 font=_FONTS.f["sub"]).pack(side="left")
+        email_var = tk.StringVar()
+        tk.Entry(row1, textvariable=email_var, width=30, font=_FONTS.f["sub"],
+                 bg="#ffffff", fg=C_TEXT, relief="solid", bd=1,
+                 highlightthickness=1, highlightcolor=C_BRAND,
+                 highlightbackground=C_BORDER).pack(side="left", padx=(8, 0), ipady=3)
+
+        row2 = tk.Frame(card, bg=C_CARD)
+        row2.pack(fill="x", pady=(10, 0))
+        tk.Label(row2, text="密码", bg=C_CARD, fg=C_SUB,
+                 font=_FONTS.f["sub"]).pack(side="left")
+        pwd_var = tk.StringVar()
+        tk.Entry(row2, textvariable=pwd_var, width=30, show="•",
+                 font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
+                 relief="solid", bd=1, highlightthickness=1,
+                 highlightcolor=C_BRAND, highlightbackground=C_BORDER
+                 ).pack(side="left", padx=(8, 0), ipady=3)
+
+        remember = tk.BooleanVar(value=True)
+        tk.Checkbutton(card, text="记住账号密码（下次自动登录）", variable=remember,
+                       bg=C_CARD, fg=C_SUB, activebackground=C_CARD,
+                       selectcolor=C_CARD, font=_FONTS.f["sub"],
+                       relief="flat", bd=0, highlightthickness=0).pack(anchor="w", pady=(10, 0))
+
+        def do_login():
+            email = (email_var.get() or "").strip()
+            pwd = pwd_var.get() or ""
+            if not email or not pwd:
+                self._flash_status("账号和密码都要填", color="#c0392b")
+                return
+            if remember.get():
+                try:
+                    app_config.set_ss_credentials(email, pwd)
+                except Exception:
+                    pass
             try:
                 self._ss_login_dlg = None
                 dlg.destroy()
             except Exception:
                 pass
-            self._clear_ss_alert()
-            self._requery_ss()
-            self._flash_status("卖家精灵已登录，数据已刷新", color=C_SUCCESS)
+            submitted = open_login_window(
+                LOGIN_URL, "登录卖家精灵",
+                login_url_marker=LOGIN_URL_MARKER,
+                on_success=self._on_ss_login_success,
+                credentials={"email": email, "password": pwd})
+            if submitted:
+                self._flash_status("正在用内置浏览器登录卖家精灵…", color=C_BRAND_PR)
+            else:
+                self._flash_status("登录失败，请在设置里检查账号", color="#c0392b")
 
-        row = tk.Frame(card, bg=C_CARD)
-        row.pack(fill="x", pady=(16, 0))
-        Pill(row, "我已登录，继续", C_BRAND, "#ffffff", _FONTS.f["ui"],
-             on_click=done, padx=14, pady=6).widget.pack(side="left")
-
-        def open_settings():
-            try:
-                self._ss_login_dlg = None
-                dlg.destroy()
-            except Exception:
-                pass
-            self._open_settings()
-
-        Pill(row, "去设置保存账号", "#e9eef6", C_BRAND, _FONTS.f["ui"],
-             on_click=open_settings, padx=14, pady=6).widget.pack(side="left", padx=(10, 0))
+        row3 = tk.Frame(card, bg=C_CARD)
+        row3.pack(fill="x", pady=(14, 0))
+        Pill(row3, "登录", C_BRAND, "#ffffff", _FONTS.f["ui"],
+             on_click=do_login, padx=18, pady=6).widget.pack(side="left")
 
     def _requery_ss(self):
         """登录成功后单独重查数据词 + 毛利率（不重跑翻译）。"""
