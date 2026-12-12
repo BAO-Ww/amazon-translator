@@ -531,23 +531,29 @@ class App:
 
     # -------------------- 整体布局 --------------------
     def _build(self):
-        # 布局：顶栏(精简) / 主体左右分栏[左=原文+译文(固定窄宽) | 右=关键词三档(弹性宽)] / 底部无按钮
+        # 布局：顶栏 / 主体（嵌套 PanedWindow，所有分区可拖拽调整大小）
+        #   上区：原文 | 译文（左右并排）
+        #   下区：产品理解竖列 | 关键词卡片列（四档在上、数据词/毛利率在下）
+        #   三处分隔条：上↔下（竖）、原文↔译文（横）、理解列↔关键词列（横）
         self._build_header()
 
         main = tk.Frame(self.root, bg=C_PAGE)
         main.pack(fill="both", expand=True, padx=18, pady=(10, 4))
 
-        # 左列：原文 + 译文（上下叠，固定窄宽——按用户红框宽度）
-        left = tk.Frame(main, bg=C_PAGE, width=330)
-        left.pack(side="left", fill="y")
-        left.pack_propagate(False)
+        # 主垂直分栏：上=原文/译文，下=产品理解+关键词卡（拖动中间分隔条调高度）
+        self._main_pw = tk.PanedWindow(
+            main, orient="vertical", bg=C_BORDER_FT,
+            sashwidth=8, sashrelief="flat", bd=0,
+        )
+        self._main_pw.pack(fill="both", expand=True)
 
-        # 右列：产品关键词三档（吃剩余宽度，越宽一行能放的胶囊越多）
-        right = tk.Frame(main, bg=C_PAGE)
-        right.pack(side="left", fill="both", expand=True, padx=(18, 0))
+        top_frame = tk.Frame(self._main_pw, bg=C_PAGE)
+        self._main_pw.add(top_frame, height=210)
+        bottom_frame = tk.Frame(self._main_pw, bg=C_PAGE)
+        self._main_pw.add(bottom_frame, stretch="always")
 
-        self._build_body(left)
-        self._build_keyword_section(right)
+        self._build_body(top_frame)
+        self._build_keyword_section(bottom_frame)
 
     def _build_footer(self):
         pass  # 底部按钮已移除：译文点击即复制；清空=全选删除
@@ -624,15 +630,26 @@ class App:
     # 注：独立 URL 输入行已移除——直接把亚马逊链接 / ASIN 粘到原文框，
     # _auto_translate_now / do_translate_now 会自动识别并抓标题。
     def _build_body(self, parent):
-        # 左列：原文（上）+ 译文（下），卡高贴合内容行数（内部无大片空白）
+        # 顶部并排：原文（左）+ 译文（右），中间横向分隔条可拖拽调宽度
+        body_pw = tk.PanedWindow(
+            parent, orient="horizontal", bg=C_BORDER_FT,
+            sashwidth=8, sashrelief="flat", bd=0,
+        )
+        body_pw.pack(fill="both", expand=True)
+
+        left_box = tk.Frame(body_pw, bg=C_PAGE)
+        right_box = tk.Frame(body_pw, bg=C_PAGE)
+        body_pw.add(left_box, stretch="always")
+        body_pw.add(right_box, stretch="always")
+
         self.input_text = self._make_text_box(
-            parent, label="原文", text_lines=6, side="top",
+            left_box, label="原文", text_lines=6, side="top",
             placeholder="粘贴英文标题，或直接粘贴亚马逊链接 / ASIN 自动取标题",
         )
         self.input_text.bind("<Button-1>", self._on_input_click_paste, add="+")
 
         self.output_text = self._make_text_box(
-            parent, label="译文", text_lines=5, readonly=True, side="top",
+            right_box, label="译文", text_lines=5, readonly=True, side="top",
             on_top=self._make_word_count,
         )
         self.output_text.bind("<Button-1>", self._on_output_click_copy, add="+")
@@ -715,21 +732,23 @@ class App:
         self._copy_all_lbl.bind("<Enter>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND_PR))
         self._copy_all_lbl.bind("<Leave>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND))
 
-        # 左右分区：左=产品理解竖列（图片在顶、理解胶囊一路顺下来）
-        #          右=四档格子 2×2（v2.12.6 按用户红框改版）
-        content = tk.Frame(kw_root, bg=C_PAGE)
+        # 左右分区：左=产品理解竖列，右=关键词卡片列
+        #   中间横向分隔条可拖拽调宽度（v2.12.14 全面板可拉伸）
+        content = tk.PanedWindow(
+            kw_root, orient="horizontal", bg=C_BORDER_FT,
+            sashwidth=8, sashrelief="flat", bd=0,
+        )
         content.pack(fill="both", expand=True)
 
-        # ---- 左：产品理解竖列（固定宽，内部可滚动，保证内容显示全面）----
-        self._und_wrap = tk.Frame(content, bg=C_PAGE, width=C_UND_W)
-        self._und_wrap.pack(side="left", fill="y")
-        self._und_wrap.pack_propagate(False)
+        # ---- 左：产品理解竖列（初始宽，内部可滚动，拖动分隔条可调宽）----
+        self._und_wrap = tk.Frame(content, bg=C_PAGE)
+        content.add(self._und_wrap, width=C_UND_W, stretch="always")
         self._build_und_column(self._und_wrap)
 
         # ---- 右：卡片竖排（v2.12.12 加了数据词+毛利率卡，总高可超窗口：
         #      整列放进可滚动画布，滚轮跟随指针位置生效）----
         self._kw_wrap = tk.Frame(content, bg=C_PAGE)
-        self._kw_wrap.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        content.add(self._kw_wrap, stretch="always")
         self._kw_canvas = tk.Canvas(self._kw_wrap, bg=C_PAGE,
                                     highlightthickness=0, bd=0)
         kw_sb = tk.Scrollbar(self._kw_wrap, orient="vertical",
@@ -780,19 +799,20 @@ class App:
         self._tier_head_rows = {}
         self._tier_cards = {}
         self._tier_rows = {}
+        # v2.12.14 还原旧布局：四档关键词在上，数据词/毛利率在下
         for idx, (tier, label, sub, bg, fg, acc) in enumerate((
-            ("ss",      "数据词",   "是什么：卖家精灵的真实市场数据（月搜/月买/ABA排名/PPC竞价），点击复制", C_SS_BG, C_SS_FG, C_SS_ACC),
             ("precise", "精准词",   "是什么：标题原文里直接定位这个产品的搜索词", C_TP_BG, C_TP_FG, "#1f6f3a"),
             ("main",    "主宽词",   "是什么：同类品 / 品类 / 材质的宽泛词",       C_TM_BG, C_TM_FG, "#205494"),
             ("related", "相关词",   "是什么：标题里其余搜索词（型号/数量/特征）", C_TR_BG, C_TR_FG, "#a95518"),
             ("similar", "同功能词", "是什么：读懂产品后同类替代品的其它叫法",     C_TS_BG, C_TS_FG, "#6b46b8"),
+            ("ss",      "数据词",   "是什么：卖家精灵的真实市场数据（月搜/月买/ABA排名/PPC竞价），点击复制", C_SS_BG, C_SS_FG, C_SS_ACC),
         )):
             tier_card = tk.Frame(
                 self._kw_grid, bg=bg,
                 highlightthickness=1, highlightbackground=C_BORDER,
                 padx=10, pady=6,
             )
-            card_row = 0 if tier == "ss" else idx + 1  # 第1行数据词、第2行毛利率
+            card_row = idx  # 四档在上(row0-3)、数据词(row4)、毛利率(row5)
             tier_card.grid(row=card_row, column=0, sticky="ew", pady=(0, 10))
             self._tier_cards[tier] = tier_card
             self._tier_rows[tier] = card_row
@@ -831,7 +851,7 @@ class App:
         """毛利率卡：上半区自动读取卖家精灵数据（按 ASIN），下半区手动试算兜底。"""
         card = tk.Frame(parent, bg=C_CARD_WHITE, highlightthickness=1,
                         highlightbackground=C_BORDER, padx=10, pady=6)
-        card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        card.grid(row=5, column=0, sticky="ew", pady=(0, 10))  # 数据词下方（v2.12.14 还原旧布局）
 
         head_row = tk.Frame(card, bg=C_CARD_WHITE)
         head_row.pack(fill="x")
