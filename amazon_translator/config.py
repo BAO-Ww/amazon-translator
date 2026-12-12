@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 import os
+import re
 import sys
 import json
 from pathlib import Path
@@ -183,6 +184,28 @@ def get_sellersprite_enabled() -> bool:
 def set_sellersprite_enabled(enabled: bool):
     cfg = load_config()
     cfg["ss_enabled"] = bool(enabled)
+    save_config(cfg)
+
+
+# ------------------------------------------------------------- 窗口位置尺寸 ----
+# 记住用户上次调整的主窗口大小与位置，下次启动直接还原（v2.12.13）。
+
+def get_window_geometry() -> str:
+    g = str(load_config().get("window_geometry", "") or "").strip()
+    # 合法形式：宽x高(+X+Y)；防止配置损坏导致启动异常
+    if re.fullmatch(r"\d{3,5}x\d{3,5}(?:[-+]\d+[-+]\d+)?", g):
+        w, h = g.split("x")[0], g.split("x")[1].split("+")[0].split("-")[0]
+        if int(w) >= 800 and int(h) >= 600:
+            return g
+    return ""
+
+
+def set_window_geometry(geometry: str):
+    g = str(geometry or "").strip()
+    if not re.fullmatch(r"\d{3,5}x\d{3,5}(?:[-+]\d+[-+]\d+)?", g):
+        return
+    cfg = load_config()
+    cfg["window_geometry"] = g
     save_config(cfg)
 
 

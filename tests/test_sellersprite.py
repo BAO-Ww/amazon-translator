@@ -11,6 +11,8 @@ from amazon_translator import sellersprite as ss
 from amazon_translator.sellersprite import (
     SellerspriteError, derive_seed, fetch_keyword_data, format_chip_line,
     market_id, _normalize_item, calc_margin, parse_price_usd,
+    fetch_product_margin, _parse_product_margin, _research_body,
+    _match_margin_by_title,
 )
 
 
@@ -165,6 +167,49 @@ class TestFormatChipLine(unittest.TestCase):
                                  "searches": None, "purchases": None,
                                  "aba_rank": 0, "bid": None})
         self.assertEqual(line, "kw only")
+
+
+class TestProductMargin(unittest.TestCase):
+    def test_research_body(self):
+        b = _research_body("b07z82895w", "US")
+        self.assertEqual(b["asins"], ["B07Z82895W"])
+        self.assertEqual(b["market"], 1)
+        self.assertTrue(b["monthName"].startswith("bsr_sales_monthly_"))
+        self.assertEqual(b["query_type"], "asin")
+
+    def test_parse_margin_match(self):
+        payload = {"code": "OK", "data": {"items": [
+            {"asin": "B0HDT143FQ", "profit": 20.0},   # 游客演示数据，不该匹配
+            {"asin": "B07Z82895W", "profit": 58.84, "price": 15.99,
+             "fba": 4.64, "averagePrice": 15.62, "totalUnits": 23161,
+             "monthName": "202611"},
+        ]}}
+        r = _parse_product_margin(payload, "B07Z82895W")
+        self.assertAlmostEqual(r["profit_pct"], 58.84)
+        self.assertAlmostEqual(r["price"], 15.99)
+        self.assertAlmostEqual(r["fba"], 4.64)
+        self.assertEqual(r["total_units"], 23161)
+
+    def test_parse_margin_no_match(self):
+        payload = {"code": "OK", "data": {"items": [
+            {"asin": "B0HDT143FQ", "profit": 20.0}]}}
+        self.assertIsNone(_parse_product_margin(payload, "B07Z82895W"))
+
+    def test_match_margin_by_title(self):
+        payload = {"code": "OK", "data": {"items": [
+            {"asin": "B000000001", "title": "Phone case iPhone 15",
+             "profit": 30.0, "price": 9.0, "fba": 3.0},
+            {"asin": "B000000002", "title": "Valve Stem Removal Tool and Tire Core",
+             "profit": 52.7, "price": 9.99, "fba": 3.85, "totalUnits": 1234},
+        ]}}
+        r = _match_margin_by_title(payload, "2 PCS Valve Stem Removal Tool & Valve Core Tool")
+        self.assertEqual(r["asin"], "B000000002")
+        self.assertAlmostEqual(r["profit_pct"], 52.7)
+        self.assertTrue(r["estimated"])
+
+    def test_invalid_asin(self):
+        with self.assertRaises(SellerspriteError):
+            fetch_product_margin("not-an-asin")
 
 
 class TestMarginCalc(unittest.TestCase):

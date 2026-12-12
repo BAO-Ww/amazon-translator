@@ -21,6 +21,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import re
@@ -30,7 +31,9 @@ import requests
 log = logging.getLogger(__name__)
 
 API_URL = "https://www.sellersprite.com/v3/api/keyword-miner"
+PRODUCT_RESEARCH_URL = "https://www.sellersprite.com/v3/api/product-research"
 MINER_PAGE_URL = "https://www.sellersprite.com/cn/v3/keyword-miner/"
+PR_PAGE_URL = "https://www.sellersprite.com/cn/v3/product-research/"
 LOGIN_URL = "https://www.sellersprite.com/w/user/login"
 LOGIN_URL_MARKER = "/w/user/login"
 TIMEOUT = 15
@@ -214,10 +217,10 @@ def _payload_to_result(payload: dict, kw: str) -> dict:
     }
 
 
-_JS_API_CALL = """
+_JS_API_CALL_TMPL = """
 (function(){
   window.__ss_result = null;
-  fetch('/v3/api/keyword-miner', {
+  fetch(__SS_PATH__, {
     method: 'POST',
     credentials: 'include',
     headers: {'Content-Type': 'application/json;charset=UTF-8'},
@@ -232,29 +235,19 @@ _JS_API_CALL = """
 """
 
 
-def fetch_keyword_data_webview(kw: str, market: int | str | None = None,
-                               timeout: int = WEBVIEW_TIMEOUT) -> dict:
-    """真实内核 cookie 会话路径：页面上下文 fetch 带登录 cookie。
-
-    未登录 → 抛 SellerspriteError(AUTH_MSG)，UI 显示"点击登录"。
-    """
+def _webview_api(path: str, body: dict, page_url: str,
+                 timeout: int = WEBVIEW_TIMEOUT) -> dict:
+    """在卖家精灵页面上下文里 POST 接口（带登录 cookie），返回 JSON payload。"""
     from .webview_fetcher import webview_available, webview_eval_on
     if not webview_available():
         raise SellerspriteError(AUTH_MSG + "（且本机没有可用的真实内核）")
-
-    body = json.dumps({
-        "keyword": (kw or "").strip(),
-        "market": market_id(market),
-        "pageNum": 1,
-        "pageSize": PAGE_SIZE,
-        "orderBy": 21,
-        "desc": True,
-        "filterRootWord": 0,
-    }, ensure_ascii=False)
-    js = _JS_API_CALL.replace("__SS_BODY__", json.dumps(body))
-    out = webview_eval_on(MINER_PAGE_URL, js, timeout=timeout, settle=2.0)
+    js = (_JS_API_CALL_TMPL
+          .replace("__SS_PATH__", json.dumps(path))
+          .replace("__SS_BODY__", json.dumps(json.dumps(body, ensure_ascii=False))))
+    out = webview_eval_on(page_url, js, timeout=timeout, settle=2.0)
     if not out:
-        raise SellerspriteError("内核会话请求超时")
+        # 页面没加载出来 / 跳转登录页导致 fetch 没结果 → 让用户登录最省事
+        raise SellerspriteError(AUTH_MSG + "（或页面加载失败）")
     try:
         res = json.loads(out)
     except ValueError as e:
@@ -264,10 +257,28 @@ def fetch_keyword_data_webview(kw: str, market: int | str | None = None,
     if status == 0:
         raise SellerspriteError(f"内核会话网络失败：{body_text[:60]}")
     try:
-        payload = json.loads(body_text)
+        return json.loads(body_text)
     except ValueError:
         # fetch 跟随 302 到登录页 → 拿到 HTML
         raise SellerspriteError(AUTH_MSG)
+
+
+def fetch_keyword_data_webview(kw: str, market: int | str | None = None,
+                               timeout: int = WEBVIEW_TIMEOUT) -> dict:
+    """真实内核 cookie 会话路径：页面上下文 fetch 带登录 cookie。
+
+    未登录 → 抛 SellerspriteError(AUTH_MSG)，UI 显示"点击登录"。
+    """
+    body = {
+        "keyword": (kw or "").strip(),
+        "market": market_id(market),
+        "pageNum": 1,
+        "pageSize": PAGE_SIZE,
+        "orderBy": 21,
+        "desc": True,
+        "filterRootWord": 0,
+    }
+    payload = _webview_api("/v3/api/keyword-miner", body, MINER_PAGE_URL, timeout)
     try:
         return _payload_to_result(payload, kw)
     except _AuthNeeded:
@@ -297,10 +308,180 @@ def format_chip_line(item: dict) -> str:
     return f"{kw}\n{second}" if second else kw
 
 
-# ---------------------------------------------------------------- 毛利率试算 ----
-# 卖家精灵的毛利率有两个来源：产品研究表（按 ASIN 估算，高套餐字段，子账号无权限）
-# 和利润计算器（输入成本算出来）。本工具取后者思路本地实现：页面标价自动带入，
-# 用户填采购价/头程/FBA费，实时算毛利与毛利率 —— 不依赖任何卖家精灵权限。
+# ---------------------------------------------------------------- 毛利率自动拉取 ----
+# 卖家精灵「产品研究」接口按 ASIN 直接返回 profit（毛利率%）、fba（FBA费）、
+# price（亚马逊标价）——这些是真实数据，不用用户手填。
+# 游客请求只返回 10 条演示数据（ASIN 不匹配）；登录后走内核 cookie 会话，
+# 按 ASIN 精确匹配才认。匹配不到就报 AUTH_MSG，UI 弹登录入口。
+
+def _research_month() -> str:
+    """卖家精灵数据滞后一个月：当前 2026-12 → bsr_sales_monthly_202611。"""
+    today = datetime.date.today()
+    y, m = (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
+    return f"bsr_sales_monthly_{y}{m:02d}"
+
+
+def _research_body(asin: str, market) -> dict:
+    return {
+        "market": market_id(market),
+        "monthName": _research_month(),
+        "asins": [str(asin).strip().upper()],
+        "query_type": "asin",
+        "page": 1,
+        "pageSize": 20,
+        "order": {"field": "total_units", "desc": True},
+    }
+
+
+def _parse_product_margin(payload: dict, asin: str) -> dict | None:
+    code = str(payload.get("code") or "").upper()
+    if code and code != "OK":
+        return None
+    data = payload.get("data") or {}
+    target = str(asin).strip().upper()
+    for item in (data.get("items") or []):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("asin") or "").strip().upper() != target:
+            continue
+        profit = item.get("profit")
+        if profit is None:
+            continue
+        try:
+            return {
+                "asin": target,
+                "profit_pct": float(profit),
+                "price": float(item.get("price")) if item.get("price") is not None else None,
+                "fba": float(item.get("fba")) if item.get("fba") is not None else None,
+                "average_price": (float(item.get("averagePrice"))
+                                  if item.get("averagePrice") is not None else None),
+                "total_units": item.get("totalUnits"),
+                "month": str(item.get("monthName") or ""),
+            }
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def fetch_product_margin(asin: str, market: int | str | None = None,
+                         timeout: int = WEBVIEW_TIMEOUT) -> dict:
+    """按 ASIN 自动拉取卖家精灵毛利率 / FBA费 / 标价。
+
+    游客演示数据与 ASIN 不匹配 → 自动切内核登录会话；仍匹配不到抛
+    SellerspriteError（UI 给"点击登录"或直接说明套餐无权限）。
+    """
+    asin = (asin or "").strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{10}", asin):
+        raise SellerspriteError("ASIN 无效")
+    body = _research_body(asin, market)
+    headers = {
+        "User-Agent": _UA,
+        "Content-Type": "application/json;charset=UTF-8",
+        "Origin": "https://www.sellersprite.com",
+        "Referer": "https://www.sellersprite.com/cn/v3/product-research/",
+        "Accept": "application/json, text/plain, */*",
+    }
+    # 游客快路：可能返回演示数据，_parse_product_margin 会过滤掉（ASIN 不匹配）
+    try:
+        resp = requests.post(PRODUCT_RESEARCH_URL, json=body, headers=headers,
+                             timeout=timeout, allow_redirects=False)
+        if resp.status_code == 200:
+            try:
+                result = _parse_product_margin(json.loads(resp.text), asin)
+            except ValueError:
+                result = None
+            if result:
+                return result
+    except requests.RequestException:
+        pass
+    # 登录会话路径
+    payload = _webview_api("/v3/api/product-research", body, PR_PAGE_URL, timeout)
+    result = _parse_product_margin(payload, asin)
+    if result:
+        return result
+    raise SellerspriteError("卖家精灵未返回该 ASIN 的毛利率（可能需登录或套餐无权限）")
+
+
+def fetch_product_margin_by_title(title: str, market: int | str | None = None,
+                                  timeout: int = WEBVIEW_TIMEOUT) -> dict:
+    """纯标题输入（无 ASIN）时：按标题关键词搜产品研究，取标题最匹配的商品毛利率。
+
+    返回的 profit/fba/price 来自卖家精灵真实商品行，但商品可能与原帖不是同一
+    Listing → 标 estimated=True，UI 注明"匹配商品估算"。
+    """
+    kw = derive_seed(title, max_words=8) or (title or "").strip()
+    if not kw:
+        raise SellerspriteError("标题为空")
+    body = {
+        "market": market_id(market),
+        "monthName": _research_month(),
+        "keywords": kw,            # 字符串（数组会被服务端 400）
+        "page": 1,
+        "pageSize": 20,
+    }
+    headers = {
+        "User-Agent": _UA,
+        "Content-Type": "application/json;charset=UTF-8",
+        "Origin": "https://www.sellersprite.com",
+        "Referer": "https://www.sellersprite.com/cn/v3/product-research/",
+        "Accept": "application/json, text/plain, */*",
+    }
+    try:
+        resp = requests.post(PRODUCT_RESEARCH_URL, json=body, headers=headers,
+                             timeout=timeout, allow_redirects=False)
+        if resp.status_code == 200:
+            try:
+                result = _match_margin_by_title(json.loads(resp.text), title)
+            except ValueError:
+                result = None
+            if result:
+                return result
+    except requests.RequestException:
+        pass
+    payload = _webview_api("/v3/api/product-research", body, PR_PAGE_URL, timeout)
+    result = _match_margin_by_title(payload, title)
+    if result:
+        return result
+    raise SellerspriteError("卖家精灵未返回匹配商品的毛利率（可能需登录或套餐无权限）")
+
+
+_STOPWORDS = {"the", "for", "with", "and", "of", "to", "in", "a", "an",
+              "pcs", "pack", "set", "tool", "tools", "removal", "valve"}
+
+
+def _match_margin_by_title(payload: dict, title: str) -> dict | None:
+    """按词重合度从产品研究列表里挑标题最接近的商品。"""
+    code = str(payload.get("code") or "").upper()
+    if code and code != "OK":
+        return None
+    words = set(re.findall(r"[a-z0-9]+", (title or "").lower()))
+    words = {w for w in words if len(w) >= 2 and w not in _STOPWORDS}
+    best = None
+    best_score = 0
+    for item in ((payload.get("data") or {}).get("items") or []):
+        if not isinstance(item, dict) or item.get("profit") is None:
+            continue
+        t = set(re.findall(r"[a-z0-9]+", str(item.get("title") or "").lower()))
+        score = len(words & t)
+        if score > best_score:
+            best_score, best = score, item
+    if best is None or best_score < 2:
+        return None
+    try:
+        return {
+            "asin": str(best.get("asin") or ""),
+            "profit_pct": float(best.get("profit")),
+            "price": (float(best.get("price"))
+                      if best.get("price") is not None else None),
+            "fba": float(best.get("fba")) if best.get("fba") is not None else None,
+            "total_units": best.get("totalUnits"),
+            "month": str(best.get("monthName") or ""),
+            "estimated": True,
+            "matched_title": str(best.get("title") or "")[:100],
+        }
+    except (TypeError, ValueError):
+        return None
+
 
 def parse_price_usd(text: str) -> float | None:
     """'$9.99' / 'US$12.30' / '9.99 USD' → 9.99；解析不出返回 None。"""
