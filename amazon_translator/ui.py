@@ -24,6 +24,11 @@ from .keywords import extract_keywords_tiered
 from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
 from .webview_fetcher import configure_proxy
 from .llm import LLMClient
+from .sellersprite import (
+    SellerspriteError, derive_seed, fetch_keyword_data, format_chip_line,
+    calc_margin, parse_price_usd,
+    LOGIN_URL, LOGIN_URL_MARKER,
+)
 from . import config as app_config
 from . import __version__
 from .updater import (
@@ -59,7 +64,10 @@ C_TP_BG = C_TM_BG = C_TR_BG = C_TS_BG = C_CARD_WHITE
 _CHIP_PILL_BG = {
     "precise": C_TP_PILL, "main": C_TM_PILL,
     "related": C_TR_PILL, "similar": C_TS_PILL,
+    "ss": "#fdeeda",   # 卖家精灵数据词 · 金橙
 }
+# 卖家精灵数据词档配色（v2.12.12：真实市场数据，区别于四档"从标题提取"的词）
+C_SS_FG = "#8a4a00"; C_SS_BG = C_CARD_WHITE; C_SS_ACC = "#c96a00"
 # 产品理解卡配色（白底）
 C_UND_BG = "#ffffff"; C_UND_ACC = "#2b6fd6"
 C_UND_W = 560  # 产品理解竖列固定宽（用户令放宽）
@@ -316,6 +324,20 @@ class Pill:
                 pass
 
     # ---------- 对外 ----------
+    def configure(self, text=None, bg=None, fg=None):
+        """改文案/配色并立即重绘（toggle 类按钮用）。"""
+        if text is not None:
+            self.text = text
+        if bg is not None:
+            self.bg = bg
+            self.hover_bg = _darker(bg, 0.88)
+        if fg is not None:
+            self.fg = fg
+        try:
+            self._rebuild()
+        except Exception:
+            pass
+
     def flash(self, text, bg, fg, ms=900):
         """点击反馈：临时换成 text/bg/fg，ms 后自动恢复。"""
         old = (self.text, self.bg, self.fg)
@@ -673,18 +695,64 @@ class App:
         self._und_wrap.pack_propagate(False)
         self._build_und_column(self._und_wrap)
 
-        # ---- 右：四档卡片单列竖排（每档吃满剩余宽度，关键词一行排开不乱折）----
-        self._kw_grid = tk.Frame(content, bg=C_PAGE)
-        self._kw_grid.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        # ---- 右：卡片竖排（v2.12.12 加了数据词+毛利率卡，总高可超窗口：
+        #      整列放进可滚动画布，滚轮跟随指针位置生效）----
+        self._kw_wrap = tk.Frame(content, bg=C_PAGE)
+        self._kw_wrap.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        self._kw_canvas = tk.Canvas(self._kw_wrap, bg=C_PAGE,
+                                    highlightthickness=0, bd=0)
+        kw_sb = tk.Scrollbar(self._kw_wrap, orient="vertical",
+                             command=self._kw_canvas.yview, width=8, bd=0)
+        self._kw_grid = tk.Frame(self._kw_canvas, bg=C_PAGE)
+        self._kw_canvas.create_window((0, 0), window=self._kw_grid,
+                                      anchor="nw", tags="grid")
+        self._kw_grid.bind(
+            "<Configure>",
+            lambda e: self._kw_canvas.configure(
+                scrollregion=self._kw_canvas.bbox("all")))
+        self._kw_canvas.bind(
+            "<Configure>",
+            lambda e: self._kw_canvas.itemconfigure("grid", width=e.width))
         self._kw_grid.columnconfigure(0, weight=1)
+
+        def _on_kw_wheel(e):
+            try:
+                delta = -1 if e.delta > 0 else 1
+                self._kw_canvas.yview_scroll(delta, "units")
+            except Exception:
+                pass
+        self._kw_wheel = _on_kw_wheel
+        self._kw_canvas.bind("<MouseWheel>", _on_kw_wheel)
+        self._kw_grid.bind("<MouseWheel>", _on_kw_wheel)
+
+        def _kw_wheel_all(e):
+            # 全局滚轮：指针落在右列卡片区内才滚动（add=+ 不抢其它区域的滚轮）
+            try:
+                w = self.root.winfo_containing(e.x_root, e.y_root)
+            except Exception:
+                return
+            if w is None:
+                return
+            base = str(self._kw_grid)
+            p = str(w)
+            if p == base or p.startswith(base + "."):
+                _on_kw_wheel(e)
+
+        self._kw_wheel_all = _kw_wheel_all
+        self.root.bind_all("<MouseWheel>", _kw_wheel_all, add="+")
+
+        self._kw_canvas.pack(side="left", fill="both", expand=True)
+        kw_sb.pack(side="right", fill="y")
 
         # 四档卡片：单列；标题 Pill 注明档名 + 灰字注明"是什么"
         self.kw_chips = {}
+        self._tier_head_rows = {}
         for idx, (tier, label, sub, bg, fg, acc) in enumerate((
             ("precise", "精准词",   "是什么：标题原文里直接定位这个产品的搜索词", C_TP_BG, C_TP_FG, "#1f6f3a"),
             ("main",    "主宽词",   "是什么：同类品 / 品类 / 材质的宽泛词",       C_TM_BG, C_TM_FG, "#205494"),
             ("related", "相关词",   "是什么：标题里其余搜索词（型号/数量/特征）", C_TR_BG, C_TR_FG, "#a95518"),
             ("similar", "同功能词", "是什么：读懂产品后同类替代品的其它叫法",     C_TS_BG, C_TS_FG, "#6b46b8"),
+            ("ss",      "数据词",   "是什么：卖家精灵的真实市场数据（月搜/月买/ABA排名/PPC竞价），点击复制", C_SS_BG, C_SS_FG, C_SS_ACC),
         )):
             tier_card = tk.Frame(
                 self._kw_grid, bg=bg,
@@ -700,6 +768,7 @@ class App:
                  padx=12, pady=2).widget.pack(side="left", padx=(0, 8))
             tk.Label(head_row, text="· " + sub, bg=bg, fg=C_SUB,
                      font=_FONTS.f["sub"]).pack(side="left")
+            self._tier_head_rows[tier] = head_row
 
             # chip group 容器（acc 色细边框圈住关键词组）
             group_box = tk.Frame(
@@ -710,6 +779,116 @@ class App:
             group_box.pack(fill="both", expand=True, pady=(5, 0))
             group_box.bind("<Configure>", lambda e: self._schedule_reflow())
             self.kw_chips[tier] = group_box
+
+        # ---- 毛利率试算卡（v2.12.12）：不进 kw_chips（控件常驻，查询不清空）----
+        self._build_margin_card(self._kw_grid)
+
+    def _build_margin_card(self, parent):
+        """毛利率试算卡：标价自动带入（抓商品页后），填采购价等实时算毛利。
+
+        卖家精灵的毛利率出自产品研究表（高套餐字段）与利润计算器；
+        这里取计算器思路本地实现，不依赖卖家精灵权限。"""
+        card = tk.Frame(parent, bg=C_CARD_WHITE, highlightthickness=1,
+                        highlightbackground=C_BORDER, padx=10, pady=6)
+        card.grid(row=5, column=0, sticky="ew", pady=(0, 10))
+
+        head_row = tk.Frame(card, bg=C_CARD_WHITE)
+        head_row.pack(fill="x")
+        Pill(head_row, "毛利率试算", "#0e7c66", "#ffffff", _FONTS.f["sub"],
+             padx=12, pady=2).widget.pack(side="left", padx=(0, 8))
+        tk.Label(head_row, text="· 填成本实时算（同利润计算器口径），输入自动记住",
+                 bg=C_CARD_WHITE, fg=C_SUB, font=_FONTS.f["sub"]).pack(side="left")
+
+        preset = app_config.get_margin_preset()
+
+        def preset_val(key, default=""):
+            v = str(preset.get(key, "") or "")
+            return v if v else default
+
+        self._margin_vars = {}
+        body = tk.Frame(card, bg=C_CARD_WHITE)
+        body.pack(fill="x", pady=(5, 0))
+        fields = [("标价$", "price"), ("采购¥", "purchase"), ("头程¥", "freight"),
+                  ("FBA$", "fba"), ("佣金%", "commission"), ("汇率", "fx")]
+        defaults = {"commission": "15", "fx": "7.2"}
+        for i, (label, key) in enumerate(fields):
+            cell = tk.Frame(body, bg=C_CARD_WHITE)
+            cell.grid(row=i // 3, column=i % 3, sticky="w",
+                      padx=(0, 14), pady=2)
+            tk.Label(cell, text=label, bg=C_CARD_WHITE, fg=C_TEXT,
+                     font=_FONTS.f["sub"]).pack(side="left")
+            var = tk.StringVar(value=preset_val(key, defaults.get(key, "")))
+            tk.Entry(cell, textvariable=var, width=8, font=_FONTS.f["sub"],
+                     bg="#ffffff", fg=C_TEXT, relief="solid", bd=1,
+                     highlightthickness=1, highlightcolor=C_BRAND,
+                     highlightbackground=C_BORDER,
+                     ).pack(side="left", padx=(4, 0), ipady=2)
+            self._margin_vars[key] = var
+            var.trace_add("write", lambda *a, k=key: self._on_margin_input(k))
+
+        self._margin_result_lbl = tk.Label(
+            card, text="", bg=C_CARD_WHITE, fg=C_SUB, font=_FONTS.f["ui"],
+            anchor="w", justify="left", wraplength=900)
+        self._margin_result_lbl.pack(fill="x", pady=(4, 0))
+        self._margin_prev_auto_price = None
+        self._margin_after = None
+        self._recompute_margin()
+
+    def _on_margin_input(self, key):
+        """任一成本输入变化：防抖后重算 + 记住输入。"""
+        if getattr(self, "_margin_after", None):
+            try:
+                self.root.after_cancel(self._margin_after)
+            except Exception:
+                pass
+        self._margin_after = self.root.after(300, self._recompute_margin)
+
+    def _recompute_margin(self):
+        """按当前输入实时计算毛利率并写回结果行（同时持久化预设）。"""
+        if not hasattr(self, "_margin_vars"):
+            return
+        g = lambda k: self._margin_vars[k].get().strip()
+        try:
+            app_config.set_margin_preset({k: g(k) for k in self._margin_vars})
+        except Exception:
+            pass
+        lbl = self._margin_result_lbl
+        if not g("price") or not g("purchase"):
+            lbl.configure(
+                text="填采购价即自动计算；标价在抓取商品页后自动带入"
+                     "（佣金/FBA费不填按 0 算，佣金默认 15%）",
+                fg=C_SUB)
+            return
+        res = calc_margin(g("price") or None, g("purchase") or None,
+                          g("freight") or 0, g("fba") or 0,
+                          g("commission") or 15, g("fx") or 7.2)
+        if res is None:
+            lbl.configure(text="输入有误：标价/汇率需为正数，其余可为 0",
+                          fg="#c0392b")
+            return
+        color = C_SUCCESS if res["margin_pct"] >= 0 else "#c0392b"
+        lbl.configure(
+            text=(f"毛利率 {res['margin_pct']:.1f}%   ·   每件毛利 "
+                  f"${res['profit']:.2f}（¥{res['profit_cny']:.1f}）   ·   "
+                  f"佣金 ${res['commission']:.2f} + FBA + 折算成本 "
+                  f"${res['cost_usd']:.2f}"),
+            fg=color)
+
+    def _auto_fill_margin_price(self, price_text):
+        """抓取到的页面标价自动带入试算卡（不覆盖用户手改的值）。"""
+        if not hasattr(self, "_margin_vars"):
+            return
+        v = parse_price_usd(price_text)
+        if v is None:
+            return
+        var = self._margin_vars["price"]
+        cur = var.get().strip()
+        prev = self._margin_prev_auto_price
+        # 空着，或仍是上一次自动带入的值 → 更新；用户手改过则不动
+        if cur == "" or (prev is not None and cur == prev):
+            new = f"{v:g}"
+            var.set(new)
+            self._margin_prev_auto_price = new
 
     def _build_und_column(self, parent):
         """产品理解竖列：灰底面板 + 可滚动内容区（图片在顶，字段各自成白色小卡隔开）。
@@ -1029,7 +1208,7 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title("设置")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("560x470")
+        dlg.geometry("560x540")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
@@ -1112,6 +1291,29 @@ class App:
               _FONTS.f["sub"], on_click=self._save_amazon_proxy,
               padx=12, pady=5).widget.pack(side="left", padx=(8, 0))
 
+        # ---- 卖家精灵数据词开关（v2.12.12） ----
+        tk.Frame(card, bg=C_CARD, height=18).pack(fill="x")
+
+        tk.Label(card, text="卖家精灵数据词", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(anchor="w")
+        tk.Label(
+            card,
+            text="翻译完成后自动查询卖家精灵「关键词挖掘」：月搜索量 / 月购买量 / "
+                 "ABA 排名 / 中文翻译 / PPC 建议竞价（游客额度每词 20 条，无需登录）。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=480, justify="left",
+        ).pack(anchor="w", pady=(2, 6))
+
+        self._ss_toggle_pill = Pill(
+            card, "开启中（点击关闭）" if app_config.get_sellersprite_enabled()
+            else "已关闭（点击开启）",
+            C_SUCCESS if app_config.get_sellersprite_enabled() else C_BORDER,
+            "#ffffff" if app_config.get_sellersprite_enabled() else C_TEXT,
+            _FONTS.f["sub"], on_click=self._toggle_sellersprite,
+            padx=12, pady=5,
+        )
+        self._ss_toggle_pill.widget.pack(anchor="w")
+
         self._settings_hint = tk.Label(
             card, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
             anchor="w", wraplength=480, justify="left",
@@ -1125,6 +1327,20 @@ class App:
         configure_proxy(url)
         self._settings_hint.configure(
             text="已保存抓取代理：" + (url or "直连（页面可能为中文）"),
+            fg=C_SUCCESS)
+
+    def _toggle_sellersprite(self):
+        """切换卖家精灵数据词：即时保存，按钮自改文案/配色。"""
+        enabled = not app_config.get_sellersprite_enabled()
+        app_config.set_sellersprite_enabled(enabled)
+        p = self._ss_toggle_pill
+        p.configure(
+            text="开启中（点击关闭）" if enabled else "已关闭（点击开启）",
+            bg=C_SUCCESS if enabled else C_BORDER,
+            fg="#ffffff" if enabled else C_TEXT,
+        )
+        self._settings_hint.configure(
+            text="数据词已开启" if enabled else "数据词已关闭（本轮查询不再拉取）",
             fg=C_SUCCESS)
 
     def _reset_update_source(self):
@@ -1664,6 +1880,14 @@ class App:
         self._all_keywords = []
         self._tier_chips = {}
         self._tier_pills = {}
+        # 数据词说明（月份/错误）也一并清掉，避免上一轮残留
+        note_lbl = getattr(self, "_ss_note_lbl", None)
+        if note_lbl is not None:
+            try:
+                if note_lbl.winfo_exists():
+                    note_lbl.configure(text="")
+            except Exception:
+                pass
         # 新一轮查询开始：理解列恢复占位提示
         try:
             self._show_und_placeholder()
@@ -1714,6 +1938,124 @@ class App:
         except Exception:
             self._reflow_all()
         self._diag(f"render total={total} engine={engine}")
+
+    def _render_ss_data(self, ss_data):
+        """卖家精灵数据词卡（v2.12.12）：真实市场数据胶囊 + 月份说明。
+
+        ss_data: {"keyword","total","month","items":[...]} 或 {"error": msg}；
+        None = 功能关闭或本轮未查询（卡片留空即可，不显示噪音）。
+        """
+        box = self.kw_chips.get("ss")
+        if box is None:
+            return
+        bg = box.cget("bg")
+        for w in box.winfo_children():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self._tier_chips.pop("ss", None)
+        self._tier_pills.pop("ss", None)
+
+        # 标题行右侧的说明（head row 不参与 reflow，月份信息放这里最稳）
+        note_lbl = getattr(self, "_ss_note_lbl", None)
+        if note_lbl is None or not note_lbl.winfo_exists():
+            head = self._tier_head_rows.get("ss")
+            if head is None:
+                return
+            note_lbl = tk.Label(head, text="", bg=head.cget("bg"),
+                                fg=C_SUB, font=_FONTS.f["sub"])
+            note_lbl.pack(side="right")
+            self._ss_note_lbl = note_lbl
+
+        if not ss_data:
+            note_lbl.configure(text="")
+            return
+        err = str(ss_data.get("error") or "").strip()
+        if err:
+            if ss_data.get("auth"):
+                # 未登录：说明行变成登录入口（点击弹登录窗，成功后自动重查）
+                note_lbl.configure(
+                    text="未登录卖家精灵 —— 点这里登录后自动查询",
+                    fg=C_BRAND, cursor="hand2")
+                try:
+                    note_lbl.unbind("<Button-1>")
+                except Exception:
+                    pass
+                note_lbl.bind("<Button-1>", lambda e: self._open_ss_login())
+            else:
+                note_lbl.configure(text=f"未获取（{err}）", fg=C_SUB, cursor="arrow")
+            return
+        items = ss_data.get("items") or []
+        total = int(ss_data.get("total") or 0)
+        month = str(ss_data.get("month") or "").strip()
+        note = f"共 {total:,} 个相关词"
+        if month:
+            note = f"数据月份 {month} · {note}"
+        if not items:
+            note_lbl.configure(text=note + " · 游客额度未返回数据", cursor="arrow")
+            return
+        note_lbl.configure(text=note, cursor="arrow")
+
+        # 胶囊规格：显示文案两行（词 + 数据摘要），点击复制英文词
+        specs = []
+        for it in items:
+            kw = it.get("keyword") or ""
+            if not kw:
+                continue
+            display = format_chip_line(it)
+            specs.append((display, C_SS_FG, kw))
+        self._tier_chips["ss"] = specs
+        self._all_keywords_ss = [kw for _, _, kw in specs]
+        # 复用四档的两遍法流式换行渲染
+        try:
+            self.root.after_idle(self._reflow_all)
+            self.root.after(80, self._reflow_all)
+        except Exception:
+            self._reflow_tier("ss")
+
+    def _open_ss_login(self):
+        """弹出卖家精灵登录窗口（真实内核，cookie 落共享库），成功后自动重查。"""
+        from .webview_fetcher import open_login_window
+        try:
+            self._flash_status("已打开登录窗口，登录成功后会自动关窗并查询", color=C_BRAND_PR)
+        except Exception:
+            pass
+
+        def on_success():
+            # 主线程回调 → 回 Tk 主循环排队重查（不直接阻塞）
+            try:
+                self.root.after(200, self._requery_ss)
+            except Exception:
+                pass
+
+        open_login_window(LOGIN_URL, "登录卖家精灵（登录成功后自动关闭）",
+                          login_url_marker=LOGIN_URL_MARKER,
+                          on_success=on_success)
+
+    def _requery_ss(self):
+        """登录成功后单独重查数据词（不重跑翻译）。"""
+        seed = getattr(self, "_ss_last_seed", "") or ""
+        if not seed:
+            return
+        box = self.kw_chips.get("ss")
+        if box is None:
+            return
+        note_lbl = getattr(self, "_ss_note_lbl", None)
+        if note_lbl is not None and note_lbl.winfo_exists():
+            note_lbl.configure(text="正在查询数据词…", fg=C_SUB)
+
+        def worker():
+            data = None
+            try:
+                data = fetch_keyword_data(seed)
+            except SellerspriteError as e:
+                data = {"error": str(e), "auth": "登录" in str(e) or "登陆" in str(e)}
+            except Exception as e:
+                data = {"error": f"{type(e).__name__}"}
+            self._job_q.put(("done_ss", data))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # chip 可用行宽兜底值（右列弹性宽，实际以 group_box.winfo_width() 动态计算）
     _CHIP_AVAIL_W = 430
@@ -1902,9 +2244,24 @@ class App:
                         except Exception:
                             img_url = ""
                     result, kws, kw_zh, und, engine = self._do_translate(title, pinfo)
+                    # 卖家精灵数据词（v2.12.12）：标题种子词 → 关键词挖掘接口。
+                    # 失败一律静默降级（卡片显示原因），绝不拖垮翻译主流程。
+                    ss_data = None
+                    ss_seed = derive_seed(title)
+                    self._ss_last_seed = ss_seed
+                    if app_config.get_sellersprite_enabled() and ss_seed:
+                        try:
+                            ss_data = fetch_keyword_data(ss_seed)
+                        except SellerspriteError as e:
+                            ss_data = {"error": str(e),
+                                       "auth": "登录" in str(e) or "登陆" in str(e)}
+                        except Exception as e:
+                            self.log.warning("卖家精灵查询失败: %s: %s",
+                                             type(e).__name__, e)
+                            ss_data = {"error": f"{type(e).__name__}"}
                     self._job_q.put(("done_translate", (
                         seq, result, kws, kw_zh, und,
-                        (title, pinfo, img_url, dims, price), engine)))
+                        (title, pinfo, img_url, dims, price), engine, ss_data)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
                     # 链接 → 抓标题 + 产品介绍 + 首图 URL + 尺寸 + 标价
@@ -2030,17 +2387,27 @@ class App:
                     else:
                         self._submit_job("translate", text)
         elif kind == "done_translate":
-            result, kws, kw_zh, und, src_payload, engine = data
+            result, kws, kw_zh, und, src_payload, engine = data[:6]
+            ss_data = data[6] if len(data) > 6 else None
             self._set_output(result)
             # 顺序重要：_render_keywords 内部会 _clear_keywords（隐藏旧理解卡），
             # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
             self._render_keywords(kws, engine, kw_zh)
+            self._render_ss_data(ss_data)
             payload = src_payload if isinstance(src_payload, tuple) else (str(src_payload), "", "")
             title, pinfo, img_url, dims, price = (tuple(payload) + ("", "", "", "", ""))[:5]
+            # 页面标价 → 毛利率试算卡自动带入（用户手改过就不覆盖）
+            try:
+                self._auto_fill_margin_price(str(price or ""))
+            except Exception:
+                pass
             self._render_understanding(und, product_info=pinfo,
                                        image_url=str(img_url or ""),
                                        dimensions=str(dims or ""), price=str(price or ""))
             self._flash_status(f"完成 · {engine}")
+        elif kind == "done_ss":
+            # 登录成功后的数据词重查结果（无 seq：不参与任务陈旧竞争）
+            self._render_ss_data(data)
         elif kind == "done_fetch":
             # data 是解包后的 (title, pinfo, img_url, dims, price) —— 取字符串本身，别把元组塞进 Text
             title = str(data[0]) if data else ""

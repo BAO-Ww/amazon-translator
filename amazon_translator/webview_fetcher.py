@@ -215,6 +215,91 @@ def _mac_eval(wv, box: dict, done: threading.Event):
         done.set()
 
 
+def _mac_eval_js_once(wv, js: str, box: dict, done: threading.Event):
+    """执行任意 JS，返回字符串结果（None → 空串）。"""
+    def handler(out, err):
+        box["out"] = out if isinstance(out, str) else ("" if out is None else str(out))
+        done.set()
+    try:
+        wv.evaluateJavaScript_completionHandler_(js, handler)
+    except Exception as e:
+        box["out"] = ""
+        box["err"] = e
+        done.set()
+
+
+def _poll_handler(box: dict, done: threading.Event):
+    def handler(out, err):
+        if isinstance(out, str) and out:
+            box["out"] = out
+            done.set()
+    return handler
+
+
+def _mac_eval_on_page(wv, url: str, js: str, timeout: float, settle: float,
+                      box: dict, done: threading.Event, on_main: bool):
+    """加载 url（复用单例 cookie 会话）→ 沉降 → 执行 js → 轮询 window.__ss_result。
+
+    约定：被调 JS 自己发起异步请求（fetch/XHR），把最终结果写入
+    window.__ss_result（JSON 字符串）。这里只负责"等结果出现"。
+    """
+    from Foundation import NSURL, NSURLRequest
+
+    def pump(sec: float):
+        from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop
+        end = time.time() + sec
+        while time.time() < end:
+            NSRunLoop.currentRunLoop().runMode_beforeDate_(
+                NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
+
+    if on_main:
+        wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
+        t0 = time.time()
+        while time.time() - t0 < timeout and wv.isLoading():
+            pump(0.2)
+        pump(settle)
+        # 触发异步请求
+        wv.evaluateJavaScript_completionHandler_(js, lambda *_: None)
+        t1 = time.time()
+        while time.time() - t1 < timeout:
+            pump(0.4)
+            wv.evaluateJavaScript_completionHandler_(
+                "window.__ss_result || ''", _poll_handler(box, done))
+            if done.is_set():
+                break
+            pump(0.2)
+        return
+
+    # Tk 应用后台线程：主线程异步链
+    wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
+    state = {"t0": time.time(), "settled": False, "fired": False}
+
+    def poll():
+        now = time.time()
+        if now - state["t0"] > timeout + 10:
+            box["out"] = ""
+            done.set()
+            return
+        if wv.isLoading():
+            _mac_call_later(poll, 0.25)
+            return
+        if not state["settled"]:
+            state["settled"] = True
+            _mac_call_later(poll, max(0.5, settle))
+            return
+        if not state["fired"]:
+            state["fired"] = True
+            wv.evaluateJavaScript_completionHandler_(js, lambda *_: None)
+            _mac_call_later(poll, 0.5)
+            return
+        wv.evaluateJavaScript_completionHandler_(
+            "window.__ss_result || ''", _poll_handler(box, done))
+        if not done.is_set():
+            _mac_call_later(poll, 0.4)
+
+    _mac_call_later(poll, 0.3)
+
+
 def _mac_call_later(fn, delay: float):
     from PyObjCTools import AppHelper
     AppHelper.callLater(delay, fn)
@@ -302,6 +387,186 @@ def webview_fetch(url: str, timeout: float = 45.0) -> str:
         time.sleep(2.0)
         html = _do_fetch(url, timeout)
     return html
+
+
+def webview_eval_on(url: str, js: str, timeout: float = 30.0,
+                    settle: float = 2.0) -> str:
+    """在真实内核加载 url（带 cookie 会话）后执行 js，返回其写入的
+    window.__ss_result 字符串；失败返回空串。
+
+    用途：卖家精灵等"登录态才给数据"的接口 —— 页面上下文里的
+    fetch(..., credentials:'include') 自动带 cookie，等价于真人在网页上点查询。
+    """
+    if sys.platform == "darwin":
+        box: dict = {}
+        done = threading.Event()
+        try:
+            if threading.current_thread() is threading.main_thread():
+                wv = _mac_prepare()
+                _mac_eval_on_page(wv, url, js, timeout, settle, box, done,
+                                  on_main=True)
+            else:
+                from PyObjCTools import AppHelper
+
+                def start():
+                    try:
+                        wv = _mac_prepare()
+                        _mac_eval_on_page(wv, url, js, timeout, settle, box,
+                                          done, on_main=False)
+                    except Exception as e:
+                        box["out"] = ""
+                        box["err"] = e
+                        done.set()
+
+                AppHelper.callAfter(start)
+                done.wait(timeout + 20)
+            return box.get("out", "") if isinstance(box.get("out"), str) else ""
+        except Exception:
+            return ""
+    if sys.platform == "win32":
+        return _win_eval_on(url, js, timeout, settle)
+    return ""
+
+
+def _win_eval_on(url: str, js: str, timeout: float, settle: float) -> str:
+    """Windows：pywebview 窗口加载页面后执行 js，轮询 __ss_result。"""
+    try:
+        import webview
+    except Exception:
+        return ""
+    box: dict = {}
+    evt = threading.Event()
+
+    def runner():
+        try:
+            w = webview.create_window("AmazonTranslator", url, hidden=True,
+                                      width=1280, height=1000)
+
+            def grab():
+                try:
+                    time.sleep(settle)
+                    w.evaluate_js(js)
+                    t0 = time.time()
+                    while time.time() - t0 < timeout:
+                        out = w.evaluate_js("window.__ss_result || ''")
+                        if out:
+                            box["out"] = str(out)
+                            break
+                        time.sleep(0.4)
+                finally:
+                    evt.set()
+                    try:
+                        w.destroy()
+                    except Exception:
+                        pass
+
+            w.events.loaded += lambda: threading.Thread(
+                target=grab, daemon=True).start()
+        except Exception:
+            evt.set()
+
+    try:
+        webview.start(runner, private_mode=False)
+    except Exception:
+        pass
+    evt.wait(timeout + 10)
+    return box.get("out", "") if isinstance(box.get("out"), str) else ""
+
+
+# ----------------------------------------------------- 可见登录窗口（macOS）----
+# 卖家精灵等站点需要登录才有数据：弹一个真实内核的可见窗口让用户登录一次，
+# cookie 落进默认 persistent DataStore（与抓取单例共享），之后接口调用直接可用。
+
+_LOGIN_WIN = {"win": None, "wv": None}
+
+
+def open_login_window(url: str, title: str = "登录",
+                      login_url_marker: str = "/w/user/login",
+                      on_success=None, timeout: int = 600):
+    """macOS：打开可见登录窗口，成功登录（URL 离开登录页）时自动关窗并回调。
+
+    on_success 在主线程被调用。非 macOS 平台仅打开窗口（pywebview），
+    登录成功与否由用户自己重试判断。
+    """
+    if sys.platform == "darwin":
+        _mac_open_login_window(url, title, login_url_marker, on_success, timeout)
+        return
+    if sys.platform == "win32":
+        import threading as _th
+        _th.Thread(target=_win_eval_on, args=(url, "window.__ss_result=1;",
+                                              1, 0.5), daemon=True).start()
+
+
+def _mac_open_login_window(url: str, title: str, marker: str,
+                           on_success, timeout: int):
+    from PyObjCTools import AppHelper
+
+    def start():
+        try:
+            from AppKit import (NSApplication, NSWindow,
+                                NSApplicationActivationPolicyRegular,
+                                NSBackingStoreBuffered, NSTitledWindowMask)
+            from Foundation import NSMakeRect, NSURL, NSURLRequest
+            from WebKit import WKWebView
+
+            app = NSApplication.sharedApplication()
+            app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+            frame = NSMakeRect(0, 0, 520, 720)
+            wv = WKWebView.alloc().initWithFrame_(frame)  # 默认共享 cookie 库
+            win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                frame, NSTitledWindowMask, NSBackingStoreBuffered, False)
+            win.setTitle_(title)
+            win.setContentView_(wv)
+            win.center()
+            win.makeKeyAndOrderFront_(None)
+            app.activateIgnoringOtherApps_(True)
+            wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
+            _LOGIN_WIN["win"] = win
+            _LOGIN_WIN["wv"] = wv
+            _LOGIN_WIN["success_cb"] = on_success
+
+            state = {"t0": time.time()}
+
+            def poll():
+                w = _LOGIN_WIN.get("win")
+                v = _LOGIN_WIN.get("wv")
+                if w is None:
+                    return
+                if time.time() - state["t0"] > timeout:
+                    _close_login_window()
+                    return
+                try:
+                    cur = str(v.URL().absoluteString() or "")
+                except Exception:
+                    cur = ""
+                if cur and "sellersprite.com" in cur and marker not in cur:
+                    cb = _LOGIN_WIN.get("success_cb")
+                    _close_login_window()
+                    if cb:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
+                    return
+                _mac_call_later(poll, 1.0)
+
+            _mac_call_later(poll, 1.5)
+        except Exception:
+            pass
+
+    AppHelper.callAfter(start)
+
+
+def _close_login_window():
+    try:
+        w = _LOGIN_WIN.get("win")
+        if w is not None:
+            w.orderOut_(None)
+            w.close()
+    except Exception:
+        pass
+    _LOGIN_WIN["win"] = None
+    _LOGIN_WIN["wv"] = None
 
 
 def _do_fetch(url: str, timeout: float) -> str:

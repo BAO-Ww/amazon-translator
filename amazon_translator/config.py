@@ -164,3 +164,49 @@ def set_amazon_proxy(url: str):
     else:
         cfg.pop("amazon_proxy", None)
     save_config(cfg)
+
+
+# ------------------------------------------------------------- 卖家精灵数据词 ----
+# v2.12.12：翻译完成后自动向卖家精灵「关键词挖掘」接口查询该产品的
+# 真实市场数据（月搜索量/购买量/ABA排名/中文翻译/PPC竞价），游客额度即可用。
+# 默认开启；设置里可一键关闭（config.json: ss_enabled = false）。
+
+def get_sellersprite_enabled() -> bool:
+    """未配置 = 开启（开箱即用）；显式 false = 用户在设置里关掉了。"""
+    cfg = load_config()
+    v = cfg.get("ss_enabled", True)
+    if isinstance(v, str):
+        return v.strip().lower() not in ("0", "false", "no", "off")
+    return bool(v)
+
+
+def set_sellersprite_enabled(enabled: bool):
+    cfg = load_config()
+    cfg["ss_enabled"] = bool(enabled)
+    save_config(cfg)
+
+
+# ------------------------------------------------------------- 毛利率试算预设 ----
+# 毛利率试算卡的成本输入（采购价/头程/FBA费/佣金比例/汇率）——
+# 记住上次输入，下次打开软件不用重填。
+
+_SS_COST_KEYS = ("price", "purchase", "freight", "fba", "commission", "fx")
+
+
+def get_margin_preset() -> dict:
+    cfg = load_config()
+    preset = cfg.get("margin_preset")
+    out = {}
+    if isinstance(preset, dict):
+        for k in _SS_COST_KEYS:
+            try:
+                out[k] = str(preset.get(k, ""))
+            except Exception:
+                pass
+    return out
+
+
+def set_margin_preset(preset: dict):
+    cfg = load_config()
+    cfg["margin_preset"] = {k: str(preset.get(k, "")) for k in _SS_COST_KEYS}
+    save_config(cfg)
