@@ -1990,13 +1990,30 @@ class App:
             vals = [v * 2.54 for v in vals]
         return " x ".join(f"{v:.1f}".rstrip("0").rstrip(".") for v in vals) + " 厘米"
 
+    @staticmethod
+    def _image_http_get(url: str, timeout: int = 15):
+        """图片下载统一走这里：GUI 从 Dock 启动没有代理环境变量，必须显式用配置代理。"""
+        import requests
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36",
+            "Referer": "https://www.amazon.com/",
+        }
+        try:
+            proxy = (app_config.get_amazon_proxy() or "").strip()
+        except Exception:
+            proxy = ""
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        try:
+            return requests.get(url, timeout=timeout, headers=headers, proxies=proxies)
+        except Exception:
+            # 代理不通时再直连一次（有些网络环境直连反而可用）
+            return requests.get(url, timeout=timeout, headers=headers)
+
     def _load_web_image(self, url: str, size=(140, 140)):
         """下载首图并缩放为 PhotoImage（主线程调用，tk 图片对象需主线程创建）。"""
         try:
-            import requests
-            r = requests.get(url, timeout=10, headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"})
+            r = self._image_http_get(url)
             if r.status_code != 200 or not r.content:
                 return None
             im = Image.open(io.BytesIO(r.content)).convert("RGB")
@@ -2031,10 +2048,7 @@ class App:
         if not url:
             return
         try:
-            import requests
-            r = requests.get(url, timeout=15, headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"})
+            r = self._image_http_get(url, timeout=20)
             if r.status_code != 200 or not r.content:
                 raise RuntimeError("下载失败")
             im = Image.open(io.BytesIO(r.content)).convert("RGB")
@@ -2074,8 +2088,7 @@ class App:
             self._flash_status("没有可复制的图片", color=C_SUB)
             return
         try:
-            import requests
-            r = requests.get(url, timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+            r = self._image_http_get(url)
             if r.status_code != 200 or not r.content:
                 raise RuntimeError("图片下载失败")
             im = Image.open(io.BytesIO(r.content)).convert("RGBA")

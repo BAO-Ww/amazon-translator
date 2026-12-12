@@ -511,10 +511,18 @@ def _extract_price(soup, html: str = "") -> str:
         except Exception:
             el = None
         if el:
-            v = _num(el.get_text(strip=True))
+            txt = el.get_text(strip=True)
+            # 非美元标价（如 CNY/¥）不是用户要的美元价，宁可不显示也别给错数字
+            if re.search(r"CNY|¥|￥", txt, re.I):
+                continue
+            v = _num(txt)
             if v:
                 return v
     if html:
+        cur = re.search(r'"currencySymbol"\s*:\s*"([^"]+)"', html)
+        symbol = cur.group(1) if cur else ""
+        if symbol and symbol != "$":
+            return ""  # 页面仍是本地币种 → 不给误导性数字
         # 页面内嵌 JSON：displayAmount 带 currency 前缀（最准）
         m = re.search(r'"displayAmount"\s*:\s*"([^"]*?\d[^"]*?)"', html)
         if m:

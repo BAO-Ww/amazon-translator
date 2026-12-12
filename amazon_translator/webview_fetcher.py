@@ -144,7 +144,30 @@ def _mac_prepare():
         _WK["wv"] = WKWebView.alloc().initWithFrame_(NSMakeRect(0, 0, 1400, 1000))
         try:
             from WebKit import WKWebsiteDataStore
-            _mac_apply_proxy(WKWebsiteDataStore.defaultDataStore())
+            store = WKWebsiteDataStore.defaultDataStore()
+            _mac_apply_proxy(store)
+            # v2.12.18：必须写 WKWebView **自己的** httpCookieStore（写
+            # NSHTTPCookieStorage.shared 无效，实测页面仍返回 CNY/中文）。
+            # i18n-prefs=USD 让 Amazon 按美元标价，lc-main=en_US 拿英文原文页。
+            from Foundation import NSHTTPCookie, NSDate, NSDefaultRunLoopMode, NSRunLoop
+            for name, value in (("i18n-prefs", "USD"), ("lc-main", "en_US")):
+                try:
+                    cookie = NSHTTPCookie.cookieWithProperties_({
+                        "Name": name, "Value": value,
+                        "Domain": ".amazon.com", "Path": "/"})
+                    done = {"ok": False}
+
+                    def _cb(_unused=None, d=done):
+                        d["ok"] = True
+
+                    store.httpCookieStore().setCookie_completionHandler_(cookie, _cb)
+                    t0 = time.time()
+                    while not done["ok"] and time.time() - t0 < 3:
+                        NSRunLoop.currentRunLoop().runMode_beforeDate_(
+                            NSDefaultRunLoopMode,
+                            NSDate.dateWithTimeIntervalSinceNow_(0.05))
+                except Exception:
+                    pass
         except Exception:
             pass
     return _WK["wv"]
