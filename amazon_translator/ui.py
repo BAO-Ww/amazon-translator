@@ -1803,7 +1803,9 @@ class App:
         top_row = tk.Frame(top_card, bg=C_CARD)
         top_row.pack(fill="x")
 
-        img_holder = tk.Frame(top_row, bg=C_CARD, width=180)
+        # v2.12.19：必须显式给 height，否则 pack_propagate(False) 下 Frame
+        # 高度只有默认 1px，图片被裁成一条细线（用户截图反馈"图片没显示"）。
+        img_holder = tk.Frame(top_row, bg=C_CARD, width=180, height=180)
         img_holder.pack(side="left", anchor="n")
         img_holder.pack_propagate(False)
         self._und_click_after = None  # 单击延迟复制定时器（双击时取消）
