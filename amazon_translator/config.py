@@ -233,3 +233,33 @@ def set_margin_preset(preset: dict):
     cfg = load_config()
     cfg["margin_preset"] = {k: str(preset.get(k, "")) for k in _SS_COST_KEYS}
     save_config(cfg)
+
+
+# -------------------- 卖家精灵账号（自动登录用）--------------------
+# 本机个人工具自用，与 API key 同样明文存于 config.json（不上传、不进仓库）。
+def get_ss_credentials() -> dict:
+    """返回 {"email": str, "password": str}；未设置则两项为空。"""
+    cfg = load_config()
+    cred = cfg.get("ss_credentials")
+    out = {"email": "", "password": ""}
+    if isinstance(cred, dict):
+        try:
+            out["email"] = str(cred.get("email", "") or "").strip()
+            out["password"] = str(cred.get("password", "") or "")
+        except Exception:
+            pass
+    return out
+
+
+def set_ss_credentials(email: str, password: str):
+    cfg = load_config()
+    cfg["ss_credentials"] = {
+        "email": str(email or "").strip(),
+        "password": str(password or ""),
+    }
+    save_config(cfg)
+
+
+def has_ss_credentials() -> bool:
+    c = get_ss_credentials()
+    return bool(c["email"] and c["password"])

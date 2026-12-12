@@ -445,6 +445,8 @@ class App:
         self._update_available = None  # 新版本号（有值时状态栏可点击下载安装包）
         self._update_downloading = False  # 下载中标志：防重复点击
         self._update_dl_path = None      # 下载完成后的文件路径
+        self._ss_logging_in = False      # 自动登录进行中，防重复触发
+        self._ss_auto_login_tried = False  # 本轮会话是否已尝试过自动登录（失败不反复弹）
 
         self._build_window()
         self._build()
@@ -574,6 +576,13 @@ class App:
         # 右侧（最右先 pack，其余向左排）
         right = tk.Frame(header, bg=C_CARD)
         right.pack(side="right", padx=18, pady=8)
+
+        # 卖家精灵登录告警条（常驻醒目：登录失效时显示，点击重新登录；默认隐藏）
+        self._ss_alert_lbl = tk.Label(
+            right, text="", bg="#fff2e0", fg="#c04400",
+            font=_FONTS.f["sub"], cursor="hand2", padx=10, pady=2)
+        self._ss_alert_lbl.bind("<Button-1>", lambda e: self._open_ss_login())
+        self._ss_alert_lbl.pack(side="right", padx=(0, 12))
 
         # 状态条（不限宽，长提示完整显示；2.5s 自动清空；有新版本时可点击下载安装包）
         self._status_lbl = tk.Label(
@@ -833,6 +842,7 @@ class App:
                     tier_card, text="", bg=bg, fg=C_SUB, font=_FONTS.f["sub"],
                     anchor="w", justify="left", wraplength=420)
                 self._ss_note_lbl.pack(fill="x", pady=(3, 0))
+                self._auto_wrap(self._ss_note_lbl, pad=24)
 
             # chip group 容器（acc 色细边框圈住关键词组）
             group_box = tk.Frame(
@@ -866,6 +876,7 @@ class App:
             bg="#edfaf4", fg=C_SUB, font=_FONTS.f["ui"],
             anchor="w", justify="left", wraplength=900, padx=6, pady=4)
         self._ss_margin_lbl.pack(fill="x", pady=(4, 0))
+        self._auto_wrap(self._ss_margin_lbl, pad=24)
 
         preset = app_config.get_margin_preset()
 
@@ -898,6 +909,7 @@ class App:
             card, text="", bg=C_CARD_WHITE, fg=C_SUB, font=_FONTS.f["ui"],
             anchor="w", justify="left", wraplength=900)
         self._margin_result_lbl.pack(fill="x", pady=(4, 0))
+        self._auto_wrap(self._margin_result_lbl, pad=24)
         self._margin_prev_auto_price = None
         self._margin_after = None
         self._recompute_margin()
@@ -977,6 +989,7 @@ class App:
                 lbl.configure(text="未登录卖家精灵 —— 点这里登录后自动读取毛利率",
                               fg=C_BRAND, cursor="hand2")
                 lbl.bind("<Button-1>", lambda e: self._open_ss_login())
+                self._on_ss_auth_failed()
             else:
                 lbl.configure(text=f"毛利率未获取：{err}")
             return
@@ -1428,11 +1441,58 @@ class App:
         )
         self._ss_toggle_pill.widget.pack(anchor="w")
 
+        # ---- 卖家精灵账号（保存后登录失效时自动填写登录）----
+        tk.Frame(card, bg=C_CARD, height=14).pack(fill="x")
+        tk.Label(card, text="卖家精灵账号（自动登录）", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(anchor="w")
+        tk.Label(
+            card,
+            text="存本机，仅用于登录失效时自动填写；账号密码不会上传。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=480, justify="left",
+        ).pack(anchor="w", pady=(2, 4))
+
+        cred = app_config.get_ss_credentials()
+        self._ss_email_var = tk.StringVar(value=cred.get("email", ""))
+        self._ss_pwd_var = tk.StringVar(value=cred.get("password", ""))
+        cred_row = tk.Frame(card, bg=C_CARD)
+        cred_row.pack(fill="x", anchor="w")
+        tk.Label(cred_row, text="账号", bg=C_CARD, fg=C_SUB,
+                 font=_FONTS.f["sub"]).pack(side="left")
+        tk.Entry(cred_row, textvariable=self._ss_email_var, width=22,
+                 font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
+                 relief="solid", bd=1, highlightthickness=1,
+                 highlightcolor=C_BRAND, highlightbackground=C_BORDER,
+                 ).pack(side="left", padx=(4, 12), ipady=2)
+        tk.Label(cred_row, text="密码", bg=C_CARD, fg=C_SUB,
+                 font=_FONTS.f["sub"]).pack(side="left")
+        tk.Entry(cred_row, textvariable=self._ss_pwd_var, width=20, show="•",
+                 font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
+                 relief="solid", bd=1, highlightthickness=1,
+                 highlightcolor=C_BRAND, highlightbackground=C_BORDER,
+                 ).pack(side="left", padx=(4, 0), ipady=2)
+        Pill(card, "保存账号并登录", C_BRAND, "#ffffff", _FONTS.f["sub"],
+             on_click=self._save_ss_credentials, padx=12, pady=5,
+             ).widget.pack(anchor="w", pady=(6, 0))
+
         self._settings_hint = tk.Label(
             card, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
             anchor="w", wraplength=480, justify="left",
         )
         self._settings_hint.pack(fill="x", pady=(6, 0))
+
+    def _save_ss_credentials(self):
+        """保存卖家精灵账号密码，并立即用其自动登录一次。"""
+        email = (self._ss_email_var.get() or "").strip()
+        pwd = self._ss_pwd_var.get() or ""
+        if not email or not pwd:
+            self._settings_hint.configure(text="账号和密码都要填", fg="#c0392b")
+            return
+        app_config.set_ss_credentials(email, pwd)
+        self._settings_hint.configure(
+            text="账号已保存到本机，正在自动登录…", fg=C_SUCCESS)
+        self._ss_auto_login_tried = False  # 允许这次自动登录
+        self.root.after(200, self._open_ss_login)
 
     def _save_amazon_proxy(self):
         """保存 Amazon 抓取代理并立即对真实内核生效。"""
@@ -1798,6 +1858,30 @@ class App:
         except Exception:
             pass
 
+    def _auto_wrap(self, label, pad=16, minw=100):
+        """让 Label 的 wraplength 随父容器宽度变化（v2.12.15：面板可拉伸后文字自动换行）。
+        绑定父容器 Configure，防抖刷新；仅当目标宽度明显变化时才重设，避免反复触发布局。"""
+        parent = label.master
+
+        def refresh(_e=None):
+            try:
+                avail = parent.winfo_width()
+                if avail < minw:
+                    return
+                new_w = max(minw, avail - pad)
+                cur = int(label.cget("wraplength") or 0)
+                if abs(new_w - cur) >= 8:
+                    label.configure(wraplength=new_w)
+            except Exception:
+                pass
+
+        label._auto_wrap_refresh = refresh
+        try:
+            parent.bind("<Configure>", lambda e: self.root.after_idle(refresh), add="+")
+        except Exception:
+            pass
+        return label
+
     def _plain_text(self, parent, text, wrap_px=300, pady=(0, 0), side="left"):
         """理解列内容纯文字（不用胶囊）：深色左对齐自动折行，点击复制整条。
         side="left" 用于字段行（跟在标签胶囊右侧）；side="top" 用于逐条竖排（产品介绍）。"""
@@ -1813,6 +1897,8 @@ class App:
             lbl.bind("<MouseWheel>", self._und_wheel, add="+")
         except Exception:
             pass
+        # 容器宽度变化（拖动分隔条）后重新按新宽度折行
+        self._auto_wrap(lbl, pad=24 if side == "top" else 12)
 
     @staticmethod
     def _wrap_text_px(text, max_px, font):
@@ -2091,6 +2177,7 @@ class App:
                 except Exception:
                     pass
                 note_lbl.bind("<Button-1>", lambda e: self._open_ss_login())
+                self._on_ss_auth_failed()
             else:
                 note_lbl.configure(text=f"未获取（{err}）", fg=C_SUB, cursor="arrow")
             return
@@ -2104,6 +2191,11 @@ class App:
             note_lbl.configure(text=note + " · 游客额度未返回数据", cursor="arrow")
             return
         note_lbl.configure(text=note, cursor="arrow")
+        # 拿到真实数据 = 登录有效，清掉顶部告警
+        try:
+            self._clear_ss_alert()
+        except Exception:
+            pass
 
         # 胶囊规格：显示文案两行（词 + 数据摘要），点击复制英文词
         specs = []
@@ -2122,24 +2214,62 @@ class App:
         except Exception:
             self._reflow_tier("ss")
 
+    def _clear_ss_alert(self):
+        """登录成功后隐藏顶部告警条。"""
+        lbl = getattr(self, "_ss_alert_lbl", None)
+        if lbl is not None:
+            try:
+                lbl.configure(text="")
+                lbl.pack_forget()
+            except Exception:
+                pass
+
+    def _on_ss_auth_failed(self):
+        """卖家精灵登录失效：顶部常驻醒目告警；有保存账号则自动登录一次。"""
+        # 数据显示成功时会被 _clear_ss_alert 清掉；这里只管失效态
+        lbl = getattr(self, "_ss_alert_lbl", None)
+        if lbl is not None:
+            try:
+                cred = app_config.get_ss_credentials()
+                has = bool(cred.get("email") and cred.get("password"))
+                txt = ("⚠ 卖家精灵登录已失效 —— 正在用已存账号自动登录…" if has
+                       else "⚠ 卖家精灵登录已失效 —— 点这里登录（可在设置里存账号密码自动登录）")
+                lbl.configure(text=txt)
+                lbl.pack(side="right", padx=(0, 12))
+            except Exception:
+                pass
+        # 有账号：本会话只自动尝试一次，避免反复弹窗
+        if app_config.has_ss_credentials() and not self._ss_auto_login_tried:
+            self._ss_auto_login_tried = True
+            self.root.after(300, self._open_ss_login)
+
     def _open_ss_login(self):
-        """弹出卖家精灵登录窗口（真实内核，cookie 落共享库），成功后自动重查。"""
+        """登录卖家精灵：有保存账号则自动填表提交；否则弹可见窗口让用户手输。
+        成功（URL 离开登录页）后自动清告警并重查数据词/毛利率。"""
         from .webview_fetcher import open_login_window
+        cred = app_config.get_ss_credentials()
+        auto = bool(cred.get("email") and cred.get("password"))
         try:
-            self._flash_status("已打开登录窗口，登录成功后会自动关窗并查询", color=C_BRAND_PR)
+            self._flash_status(
+                "正在用已存账号自动登录卖家精灵…" if auto else "已打开登录窗口，登录成功后会自动查询",
+                color=C_BRAND_PR)
         except Exception:
             pass
 
         def on_success():
-            # 主线程回调 → 回 Tk 主循环排队重查（不直接阻塞）
+            # 主线程回调 → 回 Tk 主循环排队：清告警 + 重查
             try:
+                self.root.after(100, self._clear_ss_alert)
                 self.root.after(200, self._requery_ss)
+                self.root.after(200, lambda: self._flash_status(
+                    "卖家精灵已登录，数据已刷新", color=C_SUCCESS))
             except Exception:
                 pass
 
         open_login_window(LOGIN_URL, "登录卖家精灵（登录成功后自动关闭）",
                           login_url_marker=LOGIN_URL_MARKER,
-                          on_success=on_success)
+                          on_success=on_success,
+                          credentials=cred if auto else None)
 
     def _requery_ss(self):
         """登录成功后单独重查数据词 + 毛利率（不重跑翻译）。"""

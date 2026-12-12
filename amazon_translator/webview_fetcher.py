@@ -482,14 +482,17 @@ _LOGIN_WIN = {"win": None, "wv": None}
 
 def open_login_window(url: str, title: str = "登录",
                       login_url_marker: str = "/w/user/login",
-                      on_success=None, timeout: int = 600):
+                      on_success=None, timeout: int = 600,
+                      credentials: dict | None = None):
     """macOS：打开可见登录窗口，成功登录（URL 离开登录页）时自动关窗并回调。
 
+    credentials={"email","password"} 时自动填入并提交表单（本机保存的账号）。
     on_success 在主线程被调用。非 macOS 平台仅打开窗口（pywebview），
     登录成功与否由用户自己重试判断。
     """
     if sys.platform == "darwin":
-        _mac_open_login_window(url, title, login_url_marker, on_success, timeout)
+        _mac_open_login_window(url, title, login_url_marker, on_success,
+                               timeout, credentials)
         return
     if sys.platform == "win32":
         import threading as _th
@@ -497,8 +500,39 @@ def open_login_window(url: str, title: str = "登录",
                                               1, 0.5), daemon=True).start()
 
 
+def _js_fill_login(email: str, password: str) -> str:
+    """在卖家精灵登录页注入：填 email/password_otn → 点提交。
+    页面自身的 submit handler 会把 password 做 MD5、算 salt 再 POST。"""
+    import json as _json
+    e = _json.dumps(str(email or ""))
+    p = _json.dumps(str(password or ""))
+
+    return f"""
+(function() {{
+  var email = {e}, pwd = {p};
+  if (!email || !pwd) return 'no-creds';
+  var form = document.querySelector('#form_signin') || document.querySelector('form');
+  if (!form) return 'no-form';
+  var ei = form.querySelector('input[name=email]');
+  var pi = form.querySelector('input[name=password_otn]');
+  if (!ei || !pi) return 'no-input';
+  function put(el, val) {{
+    el.value = val;
+    el.dispatchEvent(new Event('input', {{bubbles:true}}));
+    el.dispatchEvent(new Event('change', {{bubbles:true}}));
+  }}
+  put(ei, email);
+  put(pi, pwd);
+  var btn = form.querySelector('.login_btn') || form.querySelector('button[type=submit]');
+  if (!btn) return 'no-btn';
+  btn.click();
+  return 'submitted';
+}})()
+"""
+
+
 def _mac_open_login_window(url: str, title: str, marker: str,
-                           on_success, timeout: int):
+                           on_success, timeout: int, credentials=None):
     from PyObjCTools import AppHelper
 
     def start():
@@ -525,7 +559,7 @@ def _mac_open_login_window(url: str, title: str, marker: str,
             _LOGIN_WIN["wv"] = wv
             _LOGIN_WIN["success_cb"] = on_success
 
-            state = {"t0": time.time()}
+            state = {"t0": time.time(), "filled": False}
 
             def poll():
                 w = _LOGIN_WIN.get("win")
@@ -548,6 +582,20 @@ def _mac_open_login_window(url: str, title: str, marker: str,
                         except Exception:
                             pass
                     return
+                # 有保存的账号 → 页面表单就绪后自动填入并提交（只做一次）
+                if (credentials and not state["filled"]
+                        and cur and marker in cur):
+                    def _done(result):
+                        try:
+                            if result and "submitted" in str(result):
+                                state["filled"] = True
+                        except Exception:
+                            pass
+
+                    v.evaluateJavaScript_completionHandler_(
+                        _js_fill_login(credentials.get("email", ""),
+                                       credentials.get("password", "")),
+                        _done)
                 _mac_call_later(poll, 1.0)
 
             _mac_call_later(poll, 1.5)
