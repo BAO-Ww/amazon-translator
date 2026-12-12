@@ -42,8 +42,10 @@ class TestSSCredentials(unittest.TestCase):
 class TestFillLoginJS(unittest.TestCase):
     def test_contains_fields_and_submit(self):
         js = _js_fill_login("a@b.com", "secret")
-        for token in ("input[name=email]", "input[name=password_otn]",
-                      ".login_btn", "a@b.com", "secret", "btn.click()"):
+        # v2.12.20：卖家精灵改版，表单选择器更新
+        for token in ("input[name=email]", "input[type=password]",
+                      "#form_signin_passW", "#login_btn", "__ss_result",
+                      "a@b.com", "secret", "btn.click()"):
             self.assertIn(token, js)
 
     def test_escapes_quotes(self):

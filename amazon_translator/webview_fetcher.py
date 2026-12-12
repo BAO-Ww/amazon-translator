@@ -508,6 +508,114 @@ def _win_eval_on(url: str, js: str, timeout: float, settle: float) -> str:
 
 
 # ------------------------------------------------ 卖家精灵登录（安全路径）----
+def _js_ss_post_login(email: str, password: str) -> str:
+    """绕过登录页 UI（站点有异步滑块验证码会卡住 btn.click()），
+    在页面上下文里直接 POST /w/user/signin —— 用页面自带的 CryptoJS 算
+    MD5(email + MD5(pwd)) 作为 salt，和站点 submit handler 完全一致。
+    cookie 落在同一个 WKWebView data store，后续接口调用直接带登录态。
+    """
+    import json as _json
+    e = _json.dumps(str(email or ""))
+    p = _json.dumps(str(password or ""))
+    return f"""
+(function() {{
+  var email = {e}, pwd = {p};
+  function md5(s) {{ return CryptoJS.MD5(s).toString(); }}
+  var p = md5(pwd);
+  var params = 'callback=&email=' + encodeURIComponent(email)
+      + '&password=' + p
+      + '&autoLogin=Y&entry_point=direct_access'
+      + '&salt=' + encodeURIComponent(md5(email + p));
+  var out = '';
+  var x = new XMLHttpRequest();
+  x.open('POST', '/w/user/signin', false);
+  x.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+  x.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+  x.onload = function() {{ out = x.status + '|' + (x.responseText || '').slice(0, 300); }};
+  try {{ x.send(params); }} catch (err) {{ out = 'ERR:' + err; }}
+  window.__ss_result = out;
+  return out;
+}})()
+"""
+
+
+def login_with_credentials(url: str, email: str, password: str,
+                           marker: str = "/w/user/login",
+                           timeout: int = 60) -> bool:
+    """内置内核自动登录卖家精灵，返回是否成功离开登录页。
+
+    关键点：点击提交会导航走，window.__ss_result 随之销毁，因此不能用
+    webview_eval_on 读返回值判定。改为：提交后轮询 wv.URL()，
+    一旦离开 /w/user/login（且仍在 sellersprite.com）= 登录成功。
+    """
+    if sys.platform != "darwin":
+        return False
+
+    def start():
+        try:
+            from Foundation import NSURL, NSURLRequest, NSDate, NSDefaultRunLoopMode, NSRunLoop
+
+            def pump(sec):
+                end = time.time() + sec
+                while time.time() < end:
+                    NSRunLoop.currentRunLoop().runMode_beforeDate_(
+                        NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
+
+            with _WK_LOCK:
+                wv = _mac_prepare()
+                wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
+                t0 = time.time()
+                while time.time() - t0 < timeout and wv.isLoading():
+                    pump(0.2)
+                pump(2.0)
+                # v2.12.20：不再依赖站点表单 submit（异步滑块验证码会卡住），
+                # 直接在页面上下文 POST 登录接口，cookie 落进同一个 data store。
+                box: dict = {}
+                wv.evaluateJavaScript_completionHandler_(
+                    _js_ss_post_login(email, password),
+                    lambda r, e: box.update(r=r, e=e))
+                t1 = time.time()
+                while time.time() - t1 < 8 and not box.get("r"):
+                    pump(0.5)
+                resp = str(box.get("r") or "")
+                # 服务器返回后台欢迎页（含 /v2/welcome）= 登录成功
+                if ("200|" in resp and
+                        ("卖家精灵后台" in resp or "/v2/welcome" in resp)):
+                    _LOGIN_RESULT["ok"] = True
+                    # 让内核真的进后台，后续 webview_eval_on 带登录态 cookie
+                    wv.loadRequest_(NSURLRequest.requestWithURL_(
+                        NSURL.URLWithString_("https://www.sellersprite.com/v2/welcome")))
+                    pump(3.0)
+                    return
+                # 兜底：若 POST 失败，尝试填表点击（老路径）
+                wv.evaluateJavaScript_completionHandler_(
+                    _js_fill_login(email, password), lambda *_: None)
+                t2 = time.time()
+                while time.time() - t2 < 15:
+                    pump(0.5)
+                    try:
+                        cur = str(wv.URL().absoluteString() or "")
+                    except Exception:
+                        cur = ""
+                    if cur and "sellersprite.com" in cur and marker not in cur:
+                        _LOGIN_RESULT["ok"] = True
+                        return
+        except Exception as e:
+            print(f"[ss-login] inner error: {type(e).__name__}: {e}", flush=True)
+
+    from PyObjCTools import AppHelper
+    _LOGIN_RESULT["ok"] = False
+    AppHelper.callAfter(start)
+    t0 = time.time()
+    while time.time() - t0 < timeout + 15:
+        if _LOGIN_RESULT["ok"]:
+            return True
+        time.sleep(0.3)
+    return False
+
+
+_LOGIN_RESULT = {"ok": False}
+
 # v2.12.16：彻底删除原生 NSWindow 登录窗。
 # 崩溃证据（3 份 .ips 栈顶完全一致）：
 #   objc_release → autoreleasePoolPop → CFRunLoop NSTimer 回调 → Tk 主循环
@@ -526,13 +634,14 @@ def open_login_window(url: str, title: str = "登录",
         def worker():
             ok = False
             try:
-                out = webview_eval_on(
-                    url,
-                    _js_fill_login(credentials.get("email", ""),
-                                   credentials.get("password", "")),
-                    timeout=min(40, timeout), settle=2.0)
-                ok = "submitted" in str(out or "")
-            except Exception:
+                # 提交表单后写 window.__ss_result 会随页面跳转丢失，
+                # 所以改用专用 login_with_credentials：检查跳转后的 URL 判定成功。
+                ok = login_with_credentials(
+                    url, credentials.get("email", ""),
+                    credentials.get("password", ""),
+                    login_url_marker, timeout=min(60, timeout))
+            except Exception as e:
+                print(f"[ss-login] error: {type(e).__name__}: {e}", flush=True)
                 ok = False
             if ok and on_success:
                 try:
@@ -551,8 +660,16 @@ def open_login_window(url: str, title: str = "登录",
 
 
 def _js_fill_login(email: str, password: str) -> str:
-    """在卖家精灵登录页注入：填 email/password_otn → 点提交。
-    页面自身的 submit handler 会把 password 做 MD5、算 salt 再 POST。"""
+    """卖家精灵登录页自动填表提交（v2.12.20 适配新版表单）。
+
+    v2.12.19 之前找的是 #form_signin + input[name=password_otn]，站点改版后
+    这两个选择器都没了（实测 2026-12 页面）：
+      form  = #form_signin_passW
+      email = input[name=email]
+      pwd   = input[type=password]（无 name，外层 hidden[name=password] 由页面 JS 加密）
+      btn   = #login_btn / button.login-btn
+    页面自身 submit handler 会做 MD5+salt 再 POST，这里只负责填值+点击。
+    """
     import json as _json
     e = _json.dumps(str(email or ""))
     p = _json.dumps(str(password or ""))
@@ -560,12 +677,18 @@ def _js_fill_login(email: str, password: str) -> str:
     return f"""
 (function() {{
   var email = {e}, pwd = {p};
-  if (!email || !pwd) return 'no-creds';
-  var form = document.querySelector('#form_signin') || document.querySelector('form');
-  if (!form) return 'no-form';
+  // webview_eval_on 只认 window.__ss_result；旧版只用 return，结果被丢弃，
+  // 自动登录"看着在跑其实没成功"。所有分支都写进去。
+  function done(r) {{ window.__ss_result = r; return r; }}
+  if (!email || !pwd) return done('no-creds');
+  var form = document.querySelector('#form_signin_passW')
+          || document.querySelector('form.form_signin')
+          || document.querySelector('form');
+  if (!form) return done('no-form');
   var ei = form.querySelector('input[name=email]');
-  var pi = form.querySelector('input[name=password_otn]');
-  if (!ei || !pi) return 'no-input';
+  var pi = form.querySelector('input[type=password]:not([name=password])')
+        || form.querySelector('input[type=password]');
+  if (!ei || !pi) return done('no-input');
   function put(el, val) {{
     el.value = val;
     el.dispatchEvent(new Event('input', {{bubbles:true}}));
@@ -573,12 +696,17 @@ def _js_fill_login(email: str, password: str) -> str:
   }}
   put(ei, email);
   put(pi, pwd);
-  var btn = form.querySelector('.login_btn') || form.querySelector('button[type=submit]');
-  if (!btn) return 'no-btn';
+  var btn = document.querySelector('#login_btn')
+         || form.querySelector('button.login-btn')
+         || form.querySelector('.login_btn')
+         || form.querySelector('button[type=submit]');
+  if (!btn) return done('no-btn');
   btn.click();
-  return 'submitted';
+  return done('submitted');
 }})()
 """
+
+
 
 
 def _do_fetch(url: str, timeout: float) -> str:

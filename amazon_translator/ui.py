@@ -1844,6 +1844,16 @@ class App:
                      fg=C_PLACE, font=_FONTS.f["sub"],
                      anchor="w", justify="left").pack(side="top", anchor="w", pady=(6, 0))
 
+        # v2.12.20：用户要求"用在哪里 / 还能用在"也放上顶部卡（跟首图+介绍同排）
+        for _lbl, _key in (("用在哪里", "where"), ("还能用在", "more")):
+            _txt = fields[_key].strip()
+            if not _txt:
+                continue
+            Pill(intro_holder, _lbl, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                 padx=8, pady=2).widget.pack(side="top", anchor="w", pady=(6, 0))
+            self._plain_text(intro_holder, _txt,
+                             wrap_px=inner_w - 210, pady=(4, 0), side="top")
+
         # ---- 理解字段：标签独占一行，内容在下面接着排 ----
         def field_row(label, text, fg):
             text = (text or "").strip()
@@ -1869,8 +1879,7 @@ class App:
             price_num = self._only_number(price)
             if price_num:
                 field_row("页面标价", price_num, "#a95518")
-        field_row("用在哪里", fields["where"], C_UND_ACC)
-        field_row("还能用在", fields["more"], C_UND_ACC)
+        # where / more 已移到顶部卡（跟首图+产品介绍同排），这里不再重复
         field_row("选品建议", fields["advice"], C_SUCCESS)
         field_row("替代品", fields["alt"], C_UND_ACC)
 
