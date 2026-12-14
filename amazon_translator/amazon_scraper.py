@@ -297,47 +297,70 @@ _DIMS_TEXT_RE = re.compile(
     re.I)
 
 
-def _extract_dimensions(soup, html: str = "") -> str:
-    """抓详情页『产品尺寸 / Product Dimensions / 商品尺寸』，如 16.93 x 4.33 x 4.33 英寸。
+# 真正表示三围/包装尺寸的字段名关键词；只认这些，别把规格当尺寸
+_DIMS_KEYS_RE = re.compile(
+    r"(product\s+dimensions?|item\s+dimensions?|package\s+dimensions?|"
+    r"product\s+size|商品尺寸|产品尺寸|包装尺寸|外包装尺寸|尺寸)",
+    re.I)
+# 这些是规格/单维字段，绝不能当三围
+_DIMS_EXCLUDE_RE = re.compile(
+    r"^(size|item\s+size|item\s+width|item\s+length|item\s+height|"
+    r"item\s+package\s+quantity|number\s+of\s+items|型号|规格)$",
+    re.I)
 
-    v2.12.11：新版详情页把尺寸放在「测量 / Measurement」折叠区（商品尺寸行），
-    旧逻辑只扫 techSpec/keyvalue/detailBullets 会漏 → 三层兜：
-    ① 全部表格的键值行（键含 尺寸/dimension/size）
-    ② detailBullets 列表
-    ③ 整页正则兜底（三段数字 x 英寸/厘米）
+
+def _extract_dimensions(soup, html: str = "") -> str:
+    """抓详情页真正的三围字段（Product/Package Dimensions），返回如 16.93 x 4.33 x 4.33 英寸。
+
+    v2.12.21：严格收紧。旧逻辑把 'Size 1 Inch' / 'Item Width 1 inches'
+    这类单维规格当三围，UI 转换后显示误导性的 '2.5 厘米'。现在：
+    ① 表格/detailBullets 键值行：键必须含真正尺寸词且不在排除表；
+    ② 值必须是三段 'x' 数字，或键明确是 Dimensions 且值为单段也接受（极少）；
+    ③ 整页兜底只扫三段 x 英寸/厘米，避免误抓单维规格。
+    没有真实三围就返回空串 —— 不显示比显示错的好。
     """
-    # ① 全部表格键值行（覆盖新旧两版详情结构）
+    def _valid(key: str, val: str) -> bool:
+        k = (key or "").strip()
+        v = (val or "").strip()
+        if not v or _DIMS_EXCLUDE_RE.match(k):
+            return False
+        if not _DIMS_KEYS_RE.search(k) and not _DIMS_TEXT_RE.search(v):
+            return False
+        # Product/Package Dimensions 明确字段：值哪怕是单段也认（比如 '8 x 6 in' 两段）
+        if _DIMS_KEYS_RE.search(k) and "dimension" in k.lower():
+            return bool(re.search(r"\d", v))
+        # 其他字段（如中文"尺寸"）必须出现三段 x
+        return bool(_DIMS_TEXT_RE.search(v))
+
+    # ① 全部表格键值行
     try:
         for table in soup.find_all("table"):
             for tr in table.select("tr"):
                 cells = tr.find_all(["th", "td"])
                 if len(cells) < 2:
                     continue
-                key = cells[0].get_text(" ", strip=True).lower()
+                key = cells[0].get_text(" ", strip=True)
                 val = cells[1].get_text(" ", strip=True)
-                if ("尺寸" in key or "dimension" in key or
-                        key in ("size", "item size", "product size")) and val:
+                if _valid(key, val):
                     return val
     except Exception:
         pass
-    # ② detail bullets
+    # ② detail bullets / 新版「测量」区
     try:
         for li in soup.select("#detailBullets_feature_div li"):
             txt = li.get_text(" ", strip=True)
-            if "尺寸" in txt or "dimension" in txt.lower():
-                m = re.search(r"[:：]\s*(.+)", txt)
-                if m:
-                    return m.group(1).strip()
-        # 新版「测量」区有时不是表格而是 dl/行容器
+            m = re.search(r"^(.+?)\s*[:：]\s*(.+)$", txt)
+            if m and _valid(m.group(1), m.group(2)):
+                return m.group(2).strip()
         for div in soup.select('[class*="detailBullets"], [id*="productDetails"]'):
             txt = div.get_text(" ", strip=True)
-            if ("尺寸" in txt or "dimensions" in txt.lower()) and len(txt) < 400:
+            if len(txt) < 400:
                 m = _DIMS_TEXT_RE.search(txt)
                 if m:
                     return m.group(0).strip()
     except Exception:
         pass
-    # ③ 整页正则兜底：形如 16.93 x 4.33 x 4.33 英寸 / 9 x 1 x 0.8 in
+    # ③ 整页兜底：只认三段 x 英寸/厘米（不会误抓单维 Size 1 Inch）
     if html:
         m = _DIMS_TEXT_RE.search(html)
         if m:
@@ -487,14 +510,99 @@ def _extract_image(soup, html: str = "") -> str:
     return ""
 
 
-def _extract_price(soup, html: str = "") -> str:
-    """抓详情页标价；v2.12.16 只返回数字本身（如 29.99），不带 $/¥/人民币换算。
+def _num_price(t: str) -> str:
+    """从价格文本里抽出第一个数字（去掉千分位逗号），如 '$1,299.99' → '1299.99'。"""
+    m = re.search(r"(\d[\d,]*(?:\.\d+)?)", str(t or ""))
+    return m.group(1).replace(",", "") if m else ""
 
-    三层兜：买盒价格选择器 → 页面 JSON displayAmount → priceAmount 数字。
+
+def _extract_variant_price(soup, html: str = "", asin: str = "") -> str:
+    """v2.12.21：从 inline twister JSON 取『当前选中规格』对应的价格。
+
+    Amazon 多变体页的买盒价 .a-price .a-offscreen 抓到的常是推荐 offer
+    （B0HG1BQV8P 抓到 8.99），不是当前规格价格（10→19.99 / 20→27.99）。
+    真实变体价藏在 a-state 脚本里：
+      sortedDimValuesForAllDims[维度][].dimensionValueState = SELECTED
+      → slots[].displayData.priceWithoutCurrencySymbol
+
+    SELECTED 优先；若页面无 SELECTED 标记，用链接 ASIN 匹配 defaultAsin。
+    """
+    if not html:
+        return ""
+
+    def _scan(node):
+        """递归找 SELECTED 的 priceWithoutCurrencySymbol，或 defaultAsin 匹配的项。"""
+        if isinstance(node, dict):
+            state = str(node.get("dimensionValueState") or "").upper()
+            default_asin = str(node.get("defaultAsin") or "").upper()
+            price = ""
+            for slot in node.get("slots") or []:
+                if not isinstance(slot, dict):
+                    continue
+                data = slot.get("displayData") or {}
+                if isinstance(data, dict):
+                    p = data.get("priceWithoutCurrencySymbol")
+                    if p:
+                        price = _num_price(p)
+                        break
+            if price and (state == "SELECTED" or (asin and default_asin == asin.upper())):
+                return price
+            for child in node.values():
+                found = _scan(child)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for child in node:
+                found = _scan(child)
+                if found:
+                    return found
+        return ""
+
+    # ① <script type="a-state"> 的 data-a-state JSON（结构最可靠）
+    try:
+        for script in soup.find_all("script", type="a-state"):
+            raw = (script.string or script.get_text() or "").strip()
+            if not raw:
+                continue
+            # a-state 内容有时是 HTML 转义后的 JSON（&quot;），先反转义
+            if "&quot;" in raw or "&#34;" in raw:
+                import html as _html
+                raw = _html.unescape(raw)
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            found = _scan(data)
+            if found:
+                return found
+    except Exception:
+        pass
+
+    # ② 整页正则：抓 SELECTED 变体块里的价格（a-state 被 HTML 转义时的兜底）
+    try:
+        for m in re.finditer(
+            r"dimensionValueState\s*:\s*[\"']SELECTED[\"']"
+            r".{0,800}?priceWithoutCurrencySymbol\s*:\s*[\"']([\d.]+)[\"']",
+            html, re.I | re.S):
+            v = _num_price(m.group(1))
+            if v:
+                return v
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_price(soup, html: str = "", asin: str = "") -> str:
+    """抓详情页标价；v2.12.21 只返回数字本身（如 29.99），不带 $/¥/人民币换算。
+
+    优先级：当前规格变体价（twister JSON）→ 买盒价格选择器 → 页面 JSON。
     """
     def _num(t: str) -> str:
-        m = re.search(r"(\d[\d,]*(?:\.\d+)?)", str(t or ""))
-        return m.group(1).replace(",", "") if m else ""
+        return _num_price(t)
+
+    variant = _extract_variant_price(soup, html, asin)
+    if variant:
+        return variant
 
     for sel in (
         "#corePrice_feature_div .a-offscreen",       # 主买盒价格（最普遍）
@@ -552,7 +660,7 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
         )
     image_url = _extract_image(soup, html)
     dimensions = _extract_dimensions(soup, html)
-    price = _extract_price(soup, html)
+    price = _extract_price(soup, html, extract_asin(url_or_asin))
 
     parts: list[str] = []
 

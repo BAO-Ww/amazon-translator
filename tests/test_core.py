@@ -13,7 +13,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from amazon_translator.llm import LLMClient, LLMError
 from amazon_translator.updater import is_newer
-from amazon_translator.amazon_scraper import extract_asin
+from amazon_translator.amazon_scraper import (
+    extract_asin, _extract_price, _extract_dimensions,
+)
 from amazon_translator.keywords import extract_keywords_tiered
 
 
@@ -440,3 +442,58 @@ def test_mac_auto_update_possible_non_mac(monkeypatch):
     from amazon_translator import updater
     monkeypatch.setattr(updater.sys, "platform", "win32")
     assert updater.mac_auto_update_possible() is False
+
+
+# ---------------- v2.12.21：变体价格 / 详情页尺寸 ----------------
+
+_TWISTER_JSON = ('{"sortedDimValuesForAllDims":{"item_package_quantity":['
+    '{"indexInDimList":0,"defaultAsin":"B0HG1BQV8P",'
+    '"dimensionValueState":"SELECTED","dimensionValueDisplayText":"10",'
+    '"slots":[{"displayData":{"priceWithoutCurrencySymbol":"19.99"}}]},'
+    '{"indexInDimList":1,"defaultAsin":"B0H5KBK61H",'
+    '"dimensionValueState":"AVAILABLE","dimensionValueDisplayText":"20",'
+    '"slots":[{"displayData":{"priceWithoutCurrencySymbol":"27.99"}}]}]}}')
+
+
+def test_variant_price_selected_not_recommend_offer():
+    """当前规格价格来自 twister SELECTED，不能抓推荐 offer 8.99。"""
+    from bs4 import BeautifulSoup
+    html = (
+        '<script type="a-state" data-a-state=\'{"key":"desktop-twister-sort-filter-data"}\'>'
+        + _TWISTER_JSON + '</script>'
+        + '<span class="a-price"><span class="a-offscreen">$8.99</span></span>'
+    )
+    soup = BeautifulSoup(html, "lxml")
+    assert _extract_price(soup, html, "B0HG1BQV8P") == "19.99"
+
+
+def test_variant_price_switched_20():
+    """切换到规格 20 后取 27.99。"""
+    from bs4 import BeautifulSoup
+    twister = _TWISTER_JSON.replace('"dimensionValueState":"SELECTED","dimensionValueDisplayText":"10"',
+                                     '"dimensionValueState":"AVAILABLE","dimensionValueDisplayText":"10"') \
+                    .replace('"dimensionValueState":"AVAILABLE","dimensionValueDisplayText":"20"',
+                             '"dimensionValueState":"SELECTED","dimensionValueDisplayText":"20"')
+    html = '<script type="a-state" data-a-state=\'{"key":"desktop-twister-sort-filter-data"}\'>' \
+           + twister + '</script>'
+    soup = BeautifulSoup(html, "lxml")
+    assert _extract_price(soup, html, "B0H5KBK61H") == "27.99"
+
+
+def test_dimensions_reject_size_spec():
+    """Size / Item Width 属规格字段，不能当三围。"""
+    from bs4 import BeautifulSoup
+    html = (
+        '<table><tr><th>Size</th><td>1 Inch</td></tr>'
+        '<tr><th>Item Width</th><td>1 inches</td></tr></table>'
+    )
+    soup = BeautifulSoup(html, "lxml")
+    assert _extract_dimensions(soup, html) == ""
+
+
+def test_dimensions_accept_product_dimensions():
+    """真正的 Product Dimensions 三围字段可识别。"""
+    from bs4 import BeautifulSoup
+    html = '<table><tr><th>Product Dimensions</th><td>8 x 6 x 1.5 inches</td></tr></table>'
+    soup = BeautifulSoup(html, "lxml")
+    assert _extract_dimensions(soup, html) == "8 x 6 x 1.5 inches"
