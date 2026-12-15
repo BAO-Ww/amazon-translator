@@ -167,26 +167,6 @@ def set_amazon_proxy(url: str):
     save_config(cfg)
 
 
-# ------------------------------------------------------------- 卖家精灵数据词 ----
-# v2.12.12：翻译完成后自动向卖家精灵「关键词挖掘」接口查询该产品的
-# 真实市场数据（月搜索量/购买量/ABA排名/中文翻译/PPC竞价），游客额度即可用。
-# 默认开启；设置里可一键关闭（config.json: ss_enabled = false）。
-
-def get_sellersprite_enabled() -> bool:
-    """未配置 = 开启（开箱即用）；显式 false = 用户在设置里关掉了。"""
-    cfg = load_config()
-    v = cfg.get("ss_enabled", True)
-    if isinstance(v, str):
-        return v.strip().lower() not in ("0", "false", "no", "off")
-    return bool(v)
-
-
-def set_sellersprite_enabled(enabled: bool):
-    cfg = load_config()
-    cfg["ss_enabled"] = bool(enabled)
-    save_config(cfg)
-
-
 # ------------------------------------------------------------- 窗口位置尺寸 ----
 # 记住用户上次调整的主窗口大小与位置，下次启动直接还原（v2.12.13）。
 
@@ -233,33 +213,3 @@ def set_margin_preset(preset: dict):
     cfg = load_config()
     cfg["margin_preset"] = {k: str(preset.get(k, "")) for k in _SS_COST_KEYS}
     save_config(cfg)
-
-
-# -------------------- 卖家精灵账号（自动登录用）--------------------
-# 本机个人工具自用，与 API key 同样明文存于 config.json（不上传、不进仓库）。
-def get_ss_credentials() -> dict:
-    """返回 {"email": str, "password": str}；未设置则两项为空。"""
-    cfg = load_config()
-    cred = cfg.get("ss_credentials")
-    out = {"email": "", "password": ""}
-    if isinstance(cred, dict):
-        try:
-            out["email"] = str(cred.get("email", "") or "").strip()
-            out["password"] = str(cred.get("password", "") or "")
-        except Exception:
-            pass
-    return out
-
-
-def set_ss_credentials(email: str, password: str):
-    cfg = load_config()
-    cfg["ss_credentials"] = {
-        "email": str(email or "").strip(),
-        "password": str(password or ""),
-    }
-    save_config(cfg)
-
-
-def has_ss_credentials() -> bool:
-    c = get_ss_credentials()
-    return bool(c["email"] and c["password"])

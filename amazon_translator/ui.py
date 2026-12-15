@@ -24,11 +24,7 @@ from .keywords import extract_keywords_tiered
 from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
 from .webview_fetcher import configure_proxy
 from .llm import LLMClient
-from .sellersprite import (
-    SellerspriteError, derive_seed, fetch_keyword_data, format_chip_line,
-    calc_margin, parse_price_usd, fetch_product_margin, fetch_product_margin_by_title,
-    LOGIN_URL, LOGIN_URL_MARKER,
-)
+from .margin import calc_margin, parse_price_usd  # 毛利率本地试算（卖家精灵在线功能已移除）
 from . import config as app_config
 from . import __version__
 from .updater import (
@@ -64,10 +60,7 @@ C_TP_BG = C_TM_BG = C_TR_BG = C_TS_BG = C_CARD_WHITE
 _CHIP_PILL_BG = {
     "precise": C_TP_PILL, "main": C_TM_PILL,
     "related": C_TR_PILL, "similar": C_TS_PILL,
-    "ss": "#fdeeda",   # 卖家精灵数据词 · 金橙
 }
-# 卖家精灵数据词档配色（v2.12.12：真实市场数据，区别于四档"从标题提取"的词）
-C_SS_FG = "#8a4a00"; C_SS_BG = C_CARD_WHITE; C_SS_ACC = "#c96a00"
 # 产品理解卡配色（白底）
 C_UND_BG = "#ffffff"; C_UND_ACC = "#2b6fd6"
 C_UND_W = 560  # 产品理解竖列固定宽（用户令放宽）
@@ -446,7 +439,6 @@ class App:
         self._update_available = None  # 新版本号（有值时状态栏可点击下载安装包）
         self._update_downloading = False  # 下载中标志：防重复点击
         self._update_dl_path = None      # 下载完成后的文件路径
-        self._ss_logging_in = False      # 登录进行中，防重复触发
 
         self._build_window()
         self._build()
@@ -576,13 +568,6 @@ class App:
         # 右侧（最右先 pack，其余向左排）
         right = tk.Frame(header, bg=C_CARD)
         right.pack(side="right", padx=18, pady=8)
-
-        # 卖家精灵登录告警条（常驻醒目：登录失效时显示，点击重新登录；默认隐藏）
-        self._ss_alert_lbl = tk.Label(
-            right, text="", bg="#fff2e0", fg="#c04400",
-            font=_FONTS.f["sub"], cursor="hand2", padx=10, pady=2)
-        self._ss_alert_lbl.bind("<Button-1>", lambda e: self._open_ss_login())
-        self._ss_alert_lbl.pack(side="right", padx=(0, 12))
 
         # 状态条（不限宽，长提示完整显示；2.5s 自动清空；有新版本时可点击下载安装包）
         self._status_lbl = tk.Label(
@@ -816,20 +801,20 @@ class App:
         self._tier_head_rows = {}
         self._tier_cards = {}
         self._tier_rows = {}
-        # v2.12.14 还原旧布局：四档关键词在上，数据词/毛利率在下
+        # v2.12.14 还原旧布局：四档关键词在上，毛利率卡在下
+        # v2.12.26：卖家精灵数据词档已随在线功能一并移除
         for idx, (tier, label, sub, bg, fg, acc) in enumerate((
             ("precise", "精准词",   "是什么：标题原文里直接定位这个产品的搜索词", C_TP_BG, C_TP_FG, "#1f6f3a"),
             ("main",    "主宽词",   "是什么：同类品 / 品类 / 材质的宽泛词",       C_TM_BG, C_TM_FG, "#205494"),
             ("related", "相关词",   "是什么：标题里其余搜索词（型号/数量/特征）", C_TR_BG, C_TR_FG, "#a95518"),
             ("similar", "同功能词", "是什么：读懂产品后同类替代品的其它叫法",     C_TS_BG, C_TS_FG, "#6b46b8"),
-            ("ss",      "数据词",   "是什么：卖家精灵的真实市场数据（月搜/月买/ABA排名/PPC竞价），点击复制", C_SS_BG, C_SS_FG, C_SS_ACC),
         )):
             tier_card = tk.Frame(
                 self._kw_grid, bg=bg,
                 highlightthickness=1, highlightbackground=C_BORDER,
                 padx=10, pady=6,
             )
-            card_row = idx  # 四档在上(row0-3)、数据词(row4)、毛利率(row5)
+            card_row = idx  # 四档在上(row0-3)、毛利率(row4)
             tier_card.grid(row=card_row, column=0, sticky="ew", pady=(0, 10))
             self._tier_cards[tier] = tier_card
             self._tier_rows[tier] = card_row
@@ -843,15 +828,6 @@ class App:
                      font=_FONTS.f["sub"]).pack(side="left")
             self._tier_head_rows[tier] = head_row
 
-            # 数据词的说明/登录入口单独占一行：放在标题下、胶囊组上，
-            # 不会被长标题挤没（v2.12.13 修"数据词卡什么都没有"）
-            if tier == "ss":
-                self._ss_note_lbl = tk.Label(
-                    tier_card, text="", bg=bg, fg=C_SUB, font=_FONTS.f["sub"],
-                    anchor="w", justify="left", wraplength=420)
-                self._ss_note_lbl.pack(fill="x", pady=(3, 0))
-                self._auto_wrap(self._ss_note_lbl, pad=24)
-
             # chip group 容器（acc 色细边框圈住关键词组）
             group_box = tk.Frame(
                 tier_card, bg=bg,
@@ -863,29 +839,21 @@ class App:
             # 形成自激风暴（详见上方 _kw_canvas 绑定处注释）。
             self.kw_chips[tier] = group_box
 
-        # ---- 毛利率试算卡（v2.12.12）：不进 kw_chips（控件常驻，查询不清空）----
+        # ---- 毛利率试算卡（纯本地计算；v2.12.26 起不再依赖卖家精灵）----
         self._build_margin_card(self._kw_grid)
 
     def _build_margin_card(self, parent):
-        """毛利率卡：上半区自动读取卖家精灵数据（按 ASIN），下半区手动试算兜底。"""
+        """毛利率卡：纯本地手动试算（v2.12.26 起无卖家精灵自动读取区）。"""
         card = tk.Frame(parent, bg=C_CARD_WHITE, highlightthickness=1,
                         highlightbackground=C_BORDER, padx=10, pady=6)
-        card.grid(row=5, column=0, sticky="ew", pady=(0, 10))  # 数据词下方（v2.12.14 还原旧布局）
+        card.grid(row=4, column=0, sticky="ew", pady=(0, 10))  # 四档关键词下方
 
         head_row = tk.Frame(card, bg=C_CARD_WHITE)
         head_row.pack(fill="x")
         Pill(head_row, "毛利率", "#0e7c66", "#ffffff", _FONTS.f["sub"],
              padx=12, pady=2).widget.pack(side="left", padx=(0, 8))
-        tk.Label(head_row, text="· 链接查询自动读取卖家精灵数据；纯标题可用下方试算",
+        tk.Label(head_row, text="· 手动试算：填标价和成本后自动算",
                  bg=C_CARD_WHITE, fg=C_SUB, font=_FONTS.f["sub"]).pack(side="left")
-
-        # 自动数据行（卖家精灵产品研究：profit/fba/price）
-        self._ss_margin_lbl = tk.Label(
-            card, text="贴链接或标题自动读取毛利率（首次需点数据词卡的登录入口）",
-            bg="#edfaf4", fg=C_SUB, font=_FONTS.f["ui"],
-            anchor="w", justify="left", wraplength=900, padx=6, pady=4)
-        self._ss_margin_lbl.pack(fill="x", pady=(4, 0))
-        self._auto_wrap(self._ss_margin_lbl, pad=24)
 
         preset = app_config.get_margin_preset()
 
@@ -979,54 +947,6 @@ class App:
             new = f"{v:g}"
             var.set(new)
             self._margin_prev_auto_price = new
-
-    def _render_ss_margin(self, data):
-        """显示卖家精灵自动读取的毛利率；自动填入标价/FBA到试算输入。"""
-        lbl = getattr(self, "_ss_margin_lbl", None)
-        if lbl is None or not lbl.winfo_exists():
-            return
-        try:
-            lbl.unbind("<Button-1>")
-        except Exception:
-            pass
-        lbl.configure(bg="#edfaf4", fg=C_SUB, cursor="arrow")
-        if not data:
-            lbl.configure(text="贴链接或标题自动读取毛利率（首次需点数据词卡的登录入口）")
-            return
-        err = str(data.get("error") or "").strip()
-        if err:
-            if data.get("auth"):
-                lbl.configure(text="未登录卖家精灵 —— 点这里登录后自动读取毛利率",
-                              fg=C_BRAND, cursor="hand2")
-                lbl.bind("<Button-1>", lambda e: self._open_ss_login())
-                self._on_ss_auth_failed()
-            else:
-                lbl.configure(text=f"毛利率未获取：{err}")
-            return
-        profit = float(data.get("profit_pct") or 0)
-        price = data.get("price")
-        fba = data.get("fba")
-        units = data.get("total_units")
-        parts = [f"卖家精灵毛利率 {profit:.1f}%"]
-        if data.get("estimated"):
-            parts.append("匹配商品估算")
-        # v2.12.16：价格只给数字，不加货币符号、不换算人民币
-        if price is not None:
-            parts.append(f"标价 {float(price):.2f}")
-        if fba is not None:
-            parts.append(f"FBA费 {float(fba):.2f}")
-        if units:
-            parts.append(f"月销 {int(units):,}")
-        lbl.configure(text="   ·   ".join(parts),
-                      fg=C_SUCCESS if profit >= 0 else "#c0392b")
-        # 自动填入试算输入（标价/FBA），用户仍可手改
-        if price is not None:
-            self._auto_fill_margin_price(f"${float(price):.2f}")
-        if fba is not None:
-            fv = f"{float(fba):g}"
-            var = self._margin_vars.get("fba")
-            if var is not None and (not var.get().strip() or str(var.get().strip()) == "0"):
-                var.set(fv)
 
     def _build_und_column(self, parent):
         """产品理解竖列：灰底面板 + 可滚动内容区（图片在顶，字段各自成白色小卡隔开）。
@@ -1439,81 +1359,12 @@ class App:
               _FONTS.f["sub"], on_click=self._save_amazon_proxy,
               padx=12, pady=5).widget.pack(side="left", padx=(8, 0))
 
-        # ---- 卖家精灵数据词开关（v2.12.12） ----
-        tk.Frame(card, bg=C_CARD, height=18).pack(fill="x")
-
-        tk.Label(card, text="卖家精灵数据词", bg=C_CARD, fg=C_TEXT,
-                 font=_FONTS.f["ui"]).pack(anchor="w")
-        tk.Label(
-            card,
-            text="翻译完成后自动查询卖家精灵「关键词挖掘」：月搜索量 / 月购买量 / "
-                 "ABA 排名 / 中文翻译 / PPC 建议竞价（游客额度每词 20 条，无需登录）。",
-            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
-            wraplength=480, justify="left",
-        ).pack(anchor="w", pady=(2, 6))
-
-        self._ss_toggle_pill = Pill(
-            card, "开启中（点击关闭）" if app_config.get_sellersprite_enabled()
-            else "已关闭（点击开启）",
-            C_SUCCESS if app_config.get_sellersprite_enabled() else C_BORDER,
-            "#ffffff" if app_config.get_sellersprite_enabled() else C_TEXT,
-            _FONTS.f["sub"], on_click=self._toggle_sellersprite,
-            padx=12, pady=5,
-        )
-        self._ss_toggle_pill.widget.pack(anchor="w")
-
-        # ---- 卖家精灵账号（保存后登录失效时自动填写登录）----
-        tk.Frame(card, bg=C_CARD, height=14).pack(fill="x")
-        tk.Label(card, text="卖家精灵账号（自动登录）", bg=C_CARD, fg=C_TEXT,
-                 font=_FONTS.f["ui"]).pack(anchor="w")
-        tk.Label(
-            card,
-            text="存本机，仅用于登录失效时自动填写；账号密码不会上传。",
-            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
-            wraplength=480, justify="left",
-        ).pack(anchor="w", pady=(2, 4))
-
-        cred = app_config.get_ss_credentials()
-        self._ss_email_var = tk.StringVar(value=cred.get("email", ""))
-        self._ss_pwd_var = tk.StringVar(value=cred.get("password", ""))
-        cred_row = tk.Frame(card, bg=C_CARD)
-        cred_row.pack(fill="x", anchor="w")
-        tk.Label(cred_row, text="账号", bg=C_CARD, fg=C_SUB,
-                 font=_FONTS.f["sub"]).pack(side="left")
-        tk.Entry(cred_row, textvariable=self._ss_email_var, width=22,
-                 font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
-                 relief="solid", bd=1, highlightthickness=1,
-                 highlightcolor=C_BRAND, highlightbackground=C_BORDER,
-                 ).pack(side="left", padx=(4, 12), ipady=2)
-        tk.Label(cred_row, text="密码", bg=C_CARD, fg=C_SUB,
-                 font=_FONTS.f["sub"]).pack(side="left")
-        tk.Entry(cred_row, textvariable=self._ss_pwd_var, width=20, show="•",
-                 font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
-                 relief="solid", bd=1, highlightthickness=1,
-                 highlightcolor=C_BRAND, highlightbackground=C_BORDER,
-                 ).pack(side="left", padx=(4, 0), ipady=2)
-        Pill(card, "保存账号并登录", C_BRAND, "#ffffff", _FONTS.f["sub"],
-             on_click=self._save_ss_credentials, padx=12, pady=5,
-             ).widget.pack(anchor="w", pady=(6, 0))
-
+        # v2.12.26：卖家精灵数据词开关与账号配置已随在线功能一并移除
         self._settings_hint = tk.Label(
             card, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
             anchor="w", wraplength=480, justify="left",
         )
         self._settings_hint.pack(fill="x", pady=(6, 0))
-
-    def _save_ss_credentials(self):
-        """保存卖家精灵账号密码，并立即用其自动登录一次。"""
-        email = (self._ss_email_var.get() or "").strip()
-        pwd = self._ss_pwd_var.get() or ""
-        if not email or not pwd:
-            self._settings_hint.configure(text="账号和密码都要填", fg="#c0392b")
-            return
-        app_config.set_ss_credentials(email, pwd)
-        self._settings_hint.configure(
-            text="账号已保存到本机，正在登录…", fg=C_SUCCESS)
-        # 用户主动点保存才登录（非后台自动）；不再需要 _ss_auto_login_tried 标志
-        self.root.after(200, self._open_ss_login)
 
     def _save_amazon_proxy(self):
         """保存 Amazon 抓取代理并立即对真实内核生效。"""
@@ -1522,20 +1373,6 @@ class App:
         configure_proxy(url)
         self._settings_hint.configure(
             text="已保存抓取代理：" + (url or "直连（页面可能为中文）"),
-            fg=C_SUCCESS)
-
-    def _toggle_sellersprite(self):
-        """切换卖家精灵数据词：即时保存，按钮自改文案/配色。"""
-        enabled = not app_config.get_sellersprite_enabled()
-        app_config.set_sellersprite_enabled(enabled)
-        p = self._ss_toggle_pill
-        p.configure(
-            text="开启中（点击关闭）" if enabled else "已关闭（点击开启）",
-            bg=C_SUCCESS if enabled else C_BORDER,
-            fg="#ffffff" if enabled else C_TEXT,
-        )
-        self._settings_hint.configure(
-            text="数据词已开启" if enabled else "数据词已关闭（本轮查询不再拉取）",
             fg=C_SUCCESS)
 
     def _reset_update_source(self):
@@ -2227,11 +2064,15 @@ class App:
                 p = "/tmp/amazon_translator_img.png"
                 with open(p, "wb") as f:
                     f.write(png)
-                subprocess.run(
+                # v2.12.26：校验 osascript 结果，失败就走 except 给出"复制失败"提示
+                r2 = subprocess.run(
                     ["osascript", "-e",
                      f'set the clipboard to (read (POSIX file "{p}") as «class PNGf» )'],
                     capture_output=True, timeout=10,
                 )
+                if r2.returncode != 0:
+                    raise RuntimeError(
+                        f"剪贴板写入失败: {r2.stderr.decode(errors='ignore')[:120]}")
             elif os.name == "nt":
                 import win32clipboard
                 buf2 = io.BytesIO()
@@ -2261,14 +2102,6 @@ class App:
         self._all_keywords = []
         self._tier_chips = {}
         self._tier_pills = {}
-        # 数据词说明（月份/错误）也一并清掉，避免上一轮残留
-        note_lbl = getattr(self, "_ss_note_lbl", None)
-        if note_lbl is not None:
-            try:
-                if note_lbl.winfo_exists():
-                    note_lbl.configure(text="")
-            except Exception:
-                pass
         # 新一轮查询开始：理解列恢复占位提示
         try:
             self._show_und_placeholder()
@@ -2319,274 +2152,6 @@ class App:
         except Exception:
             self._reflow_all()
         self._diag(f"render total={total} engine={engine}")
-
-    def _render_ss_data(self, ss_data):
-        """卖家精灵数据词卡（v2.12.12）：真实市场数据胶囊 + 月份说明。
-
-        ss_data: {"keyword","total","month","items":[...]} 或 {"error": msg}；
-        None = 功能关闭或本轮未查询（卡片留空即可，不显示噪音）。
-        """
-        box = self.kw_chips.get("ss")
-        if box is None:
-            return
-        bg = box.cget("bg")
-        for w in box.winfo_children():
-            try:
-                w.destroy()
-            except Exception:
-                pass
-        self._tier_chips.pop("ss", None)
-        self._tier_pills.pop("ss", None)
-
-        # 标题下方的独立说明行（v2.12.13：不再塞在 head 右侧被挤没）
-        note_lbl = getattr(self, "_ss_note_lbl", None)
-        if note_lbl is None or not note_lbl.winfo_exists():
-            return
-
-        if not ss_data:
-            note_lbl.configure(text="")
-            return
-        err = str(ss_data.get("error") or "").strip()
-        if err:
-            if ss_data.get("auth"):
-                # 未登录：说明行变成登录入口（点击弹登录窗，成功后自动重查）
-                note_lbl.configure(
-                    text="未登录卖家精灵 —— 点这里登录后自动查询",
-                    fg=C_BRAND, cursor="hand2")
-                try:
-                    note_lbl.unbind("<Button-1>")
-                except Exception:
-                    pass
-                note_lbl.bind("<Button-1>", lambda e: self._open_ss_login())
-                self._on_ss_auth_failed()
-            else:
-                note_lbl.configure(text=f"未获取（{err}）", fg=C_SUB, cursor="arrow")
-            return
-        items = ss_data.get("items") or []
-        total = int(ss_data.get("total") or 0)
-        month = str(ss_data.get("month") or "").strip()
-        note = f"共 {total:,} 个相关词"
-        if month:
-            note = f"数据月份 {month} · {note}"
-        if not items:
-            note_lbl.configure(text=note + " · 游客额度未返回数据", cursor="arrow")
-            return
-        note_lbl.configure(text=note, cursor="arrow")
-        # 拿到真实数据 = 登录有效，清掉顶部告警
-        try:
-            self._clear_ss_alert()
-        except Exception:
-            pass
-
-        # 胶囊规格：显示文案两行（词 + 数据摘要），点击复制英文词
-        specs = []
-        for it in items:
-            kw = it.get("keyword") or ""
-            if not kw:
-                continue
-            display = format_chip_line(it)
-            specs.append((display, C_SS_FG, kw))
-        self._tier_chips["ss"] = specs
-        self._all_keywords_ss = [kw for _, _, kw in specs]
-        # 复用四档的两遍法流式换行渲染
-        try:
-            self.root.after_idle(self._reflow_all)
-            self.root.after(80, self._reflow_all)
-        except Exception:
-            self._reflow_tier("ss")
-
-    def _clear_ss_alert(self):
-        """登录成功后隐藏顶部告警条。"""
-        lbl = getattr(self, "_ss_alert_lbl", None)
-        if lbl is not None:
-            try:
-                lbl.configure(text="")
-                lbl.pack_forget()
-            except Exception:
-                pass
-
-    def _on_ss_auth_failed(self):
-        """卖家精灵登录失效：顶部常驻醒目告警，点它重新登录。
-
-        v2.12.23：删除「有账号就自动登录一次」的触发——自动登录在主线程跑
-        WKWebView runloop 泵，用户下线时必然失败走满超时，界面冻结（死机）。
-        改为纯手动：只显示告警条，用户点一下才登录（告警条已绑定 _open_ss_login）。
-        """
-        lbl = getattr(self, "_ss_alert_lbl", None)
-        if lbl is not None:
-            try:
-                lbl.configure(text="⚠ 卖家精灵登录已失效 —— 点这里重新登录")
-                lbl.pack(side="right", padx=(0, 12))
-            except Exception:
-                pass
-        # 不再自动登录：登录完全由用户点击告警条触发，避免后台偷偷跑内核卡死界面
-
-    def _open_ss_login(self):
-        """登录卖家精灵：有保存账号则自动填表提交；否则弹可见窗口让用户手输。
-        成功（URL 离开登录页）后自动清告警并重查数据词/毛利率。"""
-        from .webview_fetcher import open_login_window
-        cred = app_config.get_ss_credentials()
-        auto = bool(cred.get("email") and cred.get("password"))
-        try:
-            self._flash_status(
-                "正在用已存账号自动登录卖家精灵…" if auto else "已打开登录窗口，登录成功后会自动查询",
-                color=C_BRAND_PR)
-        except Exception:
-            pass
-
-        on_success = self._on_ss_login_success
-
-        # v2.12.16：新登录实现返回 True=内置内核已自动提交；False=已开系统浏览器，
-        # 需要弹确认框让用户登录完点"我已登录"。不再创建原生 NSWindow（崩溃根因）。
-        try:
-            # v2.12.22：登录内核在主线程跑 runloop 泵时驱动 Tk 刷新，
-            # 否则 Cocoa 泵独占主线程 → 界面冻结（"下线就死机"）。
-            def _ui_pump():
-                try:
-                    self.root.update_idletasks()
-                except Exception:
-                    pass
-
-            submitted = open_login_window(
-                LOGIN_URL, "登录卖家精灵",
-                login_url_marker=LOGIN_URL_MARKER,
-                on_success=on_success,
-                credentials=cred if auto else None,
-                ui_pump=_ui_pump)
-        except Exception:
-            submitted = False
-        if not submitted:
-            self.root.after(150, self._show_manual_login_dialog)
-
-    def _on_ss_login_success(self):
-        """登录成功回调（可能在 worker 线程）：回 Tk 主循环清告警并重查。"""
-        try:
-            self.root.after(100, self._clear_ss_alert)
-            self.root.after(200, self._requery_ss)
-            self.root.after(200, lambda: self._flash_status(
-                "卖家精灵已登录，数据已刷新", color=C_SUCCESS))
-        except Exception:
-            pass
-
-    def _show_manual_login_dialog(self):
-        """无保存账号：纯 Tk 输入账号密码，交给内置隐藏内核登录（无原生窗、无崩溃）。"""
-        if getattr(self, "_ss_login_dlg", None) is not None:
-            try:
-                if self._ss_login_dlg.winfo_exists():
-                    self._ss_login_dlg.lift()
-                    return
-            except Exception:
-                pass
-        dlg = tk.Toplevel(self.root)
-        dlg.title("登录卖家精灵")
-        dlg.configure(bg=C_PAGE)
-        dlg.geometry("520x280")
-        dlg.resizable(False, False)
-        dlg.transient(self.root)
-        self._ss_login_dlg = dlg
-        card = _card(dlg, bd=1, padx=18, pady=16)
-        card.pack(fill="both", expand=True, padx=14, pady=14)
-        tk.Label(card, text="登录卖家精灵（账号密码只用于本机内置浏览器登录）",
-                 bg=C_CARD, fg=C_TEXT, font=_FONTS.f["head"]).pack(anchor="w")
-        tk.Label(card, text="登录在软件的隐藏内核里完成，登录后数据词/毛利率即可自动读取。",
-                 bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
-                 wraplength=460, justify="left").pack(anchor="w", pady=(4, 10))
-
-        row1 = tk.Frame(card, bg=C_CARD)
-        row1.pack(fill="x")
-        tk.Label(row1, text="账号", bg=C_CARD, fg=C_SUB,
-                 font=_FONTS.f["sub"]).pack(side="left")
-        email_var = tk.StringVar()
-        tk.Entry(row1, textvariable=email_var, width=30, font=_FONTS.f["sub"],
-                 bg="#ffffff", fg=C_TEXT, relief="solid", bd=1,
-                 highlightthickness=1, highlightcolor=C_BRAND,
-                 highlightbackground=C_BORDER).pack(side="left", padx=(8, 0), ipady=3)
-
-        row2 = tk.Frame(card, bg=C_CARD)
-        row2.pack(fill="x", pady=(10, 0))
-        tk.Label(row2, text="密码", bg=C_CARD, fg=C_SUB,
-                 font=_FONTS.f["sub"]).pack(side="left")
-        pwd_var = tk.StringVar()
-        tk.Entry(row2, textvariable=pwd_var, width=30, show="•",
-                 font=_FONTS.f["sub"], bg="#ffffff", fg=C_TEXT,
-                 relief="solid", bd=1, highlightthickness=1,
-                 highlightcolor=C_BRAND, highlightbackground=C_BORDER
-                 ).pack(side="left", padx=(8, 0), ipady=3)
-
-        remember = tk.BooleanVar(value=True)
-        tk.Checkbutton(card, text="记住账号密码（下次自动登录）", variable=remember,
-                       bg=C_CARD, fg=C_SUB, activebackground=C_CARD,
-                       selectcolor=C_CARD, font=_FONTS.f["sub"],
-                       relief="flat", bd=0, highlightthickness=0).pack(anchor="w", pady=(10, 0))
-
-        def do_login():
-            email = (email_var.get() or "").strip()
-            pwd = pwd_var.get() or ""
-            if not email or not pwd:
-                self._flash_status("账号和密码都要填", color="#c0392b")
-                return
-            if remember.get():
-                try:
-                    app_config.set_ss_credentials(email, pwd)
-                except Exception:
-                    pass
-            try:
-                self._ss_login_dlg = None
-                dlg.destroy()
-            except Exception:
-                pass
-            submitted = open_login_window(
-                LOGIN_URL, "登录卖家精灵",
-                login_url_marker=LOGIN_URL_MARKER,
-                on_success=self._on_ss_login_success,
-                credentials={"email": email, "password": pwd})
-            if submitted:
-                self._flash_status("正在用内置浏览器登录卖家精灵…", color=C_BRAND_PR)
-            else:
-                self._flash_status("登录失败，请在设置里检查账号", color="#c0392b")
-
-        row3 = tk.Frame(card, bg=C_CARD)
-        row3.pack(fill="x", pady=(14, 0))
-        Pill(row3, "登录", C_BRAND, "#ffffff", _FONTS.f["ui"],
-             on_click=do_login, padx=18, pady=6).widget.pack(side="left")
-
-    def _requery_ss(self):
-        """登录成功后单独重查数据词 + 毛利率（不重跑翻译）。"""
-        seed = getattr(self, "_ss_last_seed", "") or ""
-        asin = getattr(self, "_ss_last_asin", "") or ""
-        if not seed and not asin:
-            return
-        box = self.kw_chips.get("ss")
-        if box is None:
-            return
-        note_lbl = getattr(self, "_ss_note_lbl", None)
-        if seed and note_lbl is not None and note_lbl.winfo_exists():
-            note_lbl.configure(text="正在查询数据词…", fg=C_SUB)
-
-        def worker():
-            if seed:
-                data = None
-                try:
-                    data = fetch_keyword_data(seed)
-                except SellerspriteError as e:
-                    data = {"error": str(e), "auth": "登录" in str(e) or "登陆" in str(e)}
-                except Exception as e:
-                    data = {"error": f"{type(e).__name__}"}
-                self._job_q.put(("done_ss", data))
-            if asin or getattr(self, "_ss_margin_seed", ""):
-                margin = None
-                try:
-                    if asin:
-                        margin = fetch_product_margin(asin)
-                    else:
-                        margin = fetch_product_margin_by_title(self._ss_margin_seed)
-                except SellerspriteError as e:
-                    margin = {"error": str(e), "auth": "登录" in str(e) or "登陆" in str(e)}
-                except Exception as e:
-                    margin = {"error": f"{type(e).__name__}"}
-                self._job_q.put(("done_ss_margin", margin))
-
-        threading.Thread(target=worker, daemon=True).start()
 
     # chip 可用行宽兜底值（右列弹性宽，实际以 group_box.winfo_width() 动态计算）
     _CHIP_AVAIL_W = 430
@@ -2820,41 +2385,10 @@ class App:
                                     kws[tier] = offline.get(tier, [])[:4]
                     except Exception:
                         pass
-                    # 卖家精灵数据词（v2.12.12）：标题种子词 → 关键词挖掘接口。
-                    # 失败一律静默降级（卡片显示原因），绝不拖垮翻译主流程。
-                    ss_data = None
-                    ss_seed = derive_seed(title)
-                    self._ss_last_seed = ss_seed
-                    if app_config.get_sellersprite_enabled() and ss_seed:
-                        try:
-                            ss_data = fetch_keyword_data(ss_seed)
-                        except SellerspriteError as e:
-                            ss_data = {"error": str(e),
-                                       "auth": "登录" in str(e) or "登陆" in str(e)}
-                        except Exception as e:
-                            self.log.warning("卖家精灵查询失败: %s: %s",
-                                             type(e).__name__, e)
-                            ss_data = {"error": f"{type(e).__name__}"}
-                    # 卖家精灵毛利率（v2.12.13）：链接→按 ASIN 精确读；纯标题→按标题关键词
-                    # 搜最匹配商品（estimated=True）。都不需要用户填任何成本。
-                    ss_margin = None
-                    self._ss_last_asin = asin
-                    self._ss_margin_seed = title
-                    if app_config.get_sellersprite_enabled():
-                        try:
-                            if asin:
-                                ss_margin = fetch_product_margin(asin)
-                            elif title:
-                                ss_margin = fetch_product_margin_by_title(title)
-                        except SellerspriteError as e:
-                            ss_margin = {"error": str(e),
-                                         "auth": "登录" in str(e) or "登陆" in str(e)}
-                        except Exception as e:
-                            ss_margin = {"error": f"{type(e).__name__}"}
+                    # v2.12.26：卖家精灵数据词/自动毛利率查询已随在线功能移除
                     self._job_q.put(("done_translate", (
                         seq, result, kws, kw_zh, und,
-                        (title, pinfo, img_url, dims, price), engine, ss_data, ss_margin,
-                        extras)))
+                        (title, pinfo, img_url, dims, price), engine, extras)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
                     # 链接 → 抓标题 + 产品介绍 + 首图 URL + 尺寸 + 标价
@@ -2991,14 +2525,11 @@ class App:
                         self._submit_job("translate", text)
         elif kind == "done_translate":
             result, kws, kw_zh, und, src_payload, engine = data[:6]
-            ss_data = data[6] if len(data) > 6 else None
-            ss_margin = data[7] if len(data) > 7 else None
-            extras = data[8] if len(data) > 8 and isinstance(data[8], dict) else {}
+            extras = data[6] if len(data) > 6 and isinstance(data[6], dict) else {}
             self._set_output(result)
             # 顺序重要：_render_keywords 内部会 _clear_keywords（隐藏旧理解卡），
             # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
             self._render_keywords(kws, engine, kw_zh)
-            self._render_ss_data(ss_data)
             payload = src_payload if isinstance(src_payload, tuple) else (str(src_payload), "", "")
             title, pinfo, img_url, dims, price = (tuple(payload) + ("", "", "", "", ""))[:5]
             # 页面标价 → 毛利率试算卡自动带入（用户手改过就不覆盖）
@@ -3006,18 +2537,11 @@ class App:
                 self._auto_fill_margin_price(str(price or ""))
             except Exception:
                 pass
-            # 卖家精灵毛利率自动拉取结果（覆盖试算卡顶行的自动数据区）
-            self._render_ss_margin(ss_margin)
             self._render_understanding(und, product_info=pinfo,
                                        image_url=str(img_url or ""),
                                        dimensions=str(dims or ""), price=str(price or ""),
                                        extras=extras)
             self._flash_status(f"完成 · {engine}")
-        elif kind == "done_ss":
-            # 登录成功后的数据词重查结果（无 seq：不参与任务陈旧竞争）
-            self._render_ss_data(data)
-        elif kind == "done_ss_margin":
-            self._render_ss_margin(data)
         elif kind == "done_fetch":
             # data 是解包后的 (title, pinfo, img_url, dims, price) —— 取字符串本身，别把元组塞进 Text
             title = str(data[0]) if data else ""
