@@ -1901,14 +1901,14 @@ class App:
             self._plain_text(intro_holder, _txt,
                              wrap_px=inner_w - 210, pady=(4, 0), side="top")
 
-        # ---- v2.12.24：短字段两两一排（网格），长字段独占整行 ----
-        # 先把短字段收集到 short_items，最后统一按 2 列排版；长字段直接整行渲染。
-        short_items: list[tuple[str, str, str]] = []   # (label, text, fg)
+        # ---- v2.12.25：核心四字段(是什么/尺寸/价格/ASIN)一排4列，其余短字段2列 ----
+        top_items: list[tuple[str, str, str]] = []     # 首排 4 列核心字段
+        short_items: list[tuple[str, str, str]] = []   # 其余短字段 2 列
 
-        def add_short(label, text, fg):
+        def add_short(label, text, fg, top=False):
             text = (text or "").strip()
             if text:
-                short_items.append((label, text, fg))
+                (top_items if top else short_items).append((label, text, fg))
 
         def field_row(label, text, fg):
             """长字段：独占整行。"""
@@ -1921,29 +1921,29 @@ class App:
             self._plain_text(row, text, wrap_px=inner_w - 24,
                              pady=(6, 0), side="top")
 
-        add_short("是什么", fields["what"], C_UND_ACC)
+        add_short("是什么", fields["what"], C_UND_ACC, top=True)
         add_short("干什么用", fields["use"], C_UND_ACC)
         # 尺寸：只显示详情页尺寸，且只换算成厘米
         dim_text = self._dimensions_only_cm(dimensions) if dimensions else ""
         if not dim_text:
             dim_text = self._dimensions_only_cm(fields["size"])
         if dim_text:
-            add_short("尺寸大小", dim_text, "#a95518")
+            add_short("尺寸大小", dim_text, "#a95518", top=True)
         # 页面标价：只要数字
         if price:
             price_num = self._only_number(price)
             if price_num:
-                add_short("页面标价", price_num, "#a95518")
+                add_short("页面标价", price_num, "#a95518", top=True)
         # where / more 已移到顶部卡，这里不再重复
         add_short("选品建议", fields["advice"], C_SUCCESS)
         add_short("替代品", fields["alt"], C_UND_ACC)
 
-        # v2.12.22 新增字段：短值进网格，长值独占行
+        # v2.12.22 新增字段：产品重量进首排（用户要求与是什么/尺寸/价格/ASIN同排）
         if extras.get("weight"):
-            add_short("产品重量", str(extras["weight"]).strip(), "#a95518")
+            add_short("产品重量", str(extras["weight"]).strip(), "#a95518", top=True)
         asin_val = str(extras.get("asin", "") or "").strip()
         if asin_val:
-            add_short("ASIN", asin_val, "#6b4fa0")
+            add_short("ASIN", asin_val, "#6b4fa0", top=True)
         if extras.get("components"):
             add_short("包含组件", str(extras["components"]).strip(), C_UND_ACC)
         var = extras.get("variants") or {}
@@ -1956,18 +1956,31 @@ class App:
             rate_txt = f"平均 {rt.get('avg', '—')} 星 · {rt.get('count', '0')} 条评价"
             add_short("客户评价", rate_txt, "#a95518")
 
-        # 短字段网格：两列，每行一个 row Frame；每格宽度 = (列宽 - 间距)/2
-        if short_items:
-            col_w = max(120, (inner_w - 8) // 2)
-            for i in range(0, len(short_items), 2):
-                grid_row = tk.Frame(body, bg=C_PAGE)
-                grid_row.pack(fill="x")
-                for label, text, fg in short_items[i:i + 2]:
-                    cell = self._und_mini_card(grid_row, in_grid=True, grid_w=col_w)
-                    Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                         padx=8, pady=2).widget.pack(side="top", anchor="w")
-                    self._plain_text(cell, text, wrap_px=col_w - 24,
-                                     pady=(6, 0), side="top")
+        # 短字段网格：grid + uniform 严格等宽，wrap 固定不反馈（否则两列参差）。
+        def render_short_grid(items, ncols, tag):
+            if not items:
+                return
+            grid_box = tk.Frame(body, bg=C_PAGE)
+            grid_box.pack(fill="x")
+            for c in range(ncols):
+                grid_box.columnconfigure(c, weight=1, uniform=tag)
+            gap = 8
+            col_w = max(90, (inner_w - gap * (ncols - 1)) // ncols)
+            for idx, (label, text, fg) in enumerate(items):
+                r, c = divmod(idx, ncols)
+                cell = tk.Frame(grid_box, bg=C_CARD, highlightthickness=1,
+                                highlightbackground=C_BORDER, padx=9, pady=8)
+                cell.grid(row=r, column=c, sticky="nsew", padx=(0, gap), pady=(0, gap))
+                cell.bind("<MouseWheel>", self._und_wheel, add="+")
+                Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                     padx=8, pady=2).widget.pack(side="top", anchor="w")
+                self._plain_text(cell, text, wrap_px=col_w - 26,
+                                 pady=(6, 0), side="top", fixed_wrap=True)
+
+        # 首排：是什么/尺寸/价格/ASIN/产品重量 五个核心字段一排 5 列
+        render_short_grid(top_items, 5, "topcol")
+        # 其余短字段两列
+        render_short_grid(short_items, 2, "shortcol")
 
         # 长字段：客户差评、差评改善建议独占整行
         rev = extras.get("reviews") or {}
@@ -2013,9 +2026,12 @@ class App:
             pass
         return label
 
-    def _plain_text(self, parent, text, wrap_px=300, pady=(0, 0), side="left"):
+    def _plain_text(self, parent, text, wrap_px=300, pady=(0, 0), side="left",
+                    fixed_wrap=False):
         """理解列内容纯文字（不用胶囊）：深色左对齐自动折行，点击复制整条。
-        side="left" 用于字段行（跟在标签胶囊右侧）；side="top" 用于逐条竖排（产品介绍）。"""
+        side="left" 用于字段行（跟在标签胶囊右侧）；side="top" 用于逐条竖排（产品介绍）。
+        fixed_wrap=True（网格短字段）：wraplength 固定，不绑动态 wrap——否则
+        内容宽度与 cell 宽度互相反馈，网格两列会宽窄不一（用户截图"太乱"）。"""
         lbl = tk.Label(parent, text=text, bg=C_CARD, fg=C_TEXT,
                        font=_FONTS.f["chip"], justify="left",
                        wraplength=max(80, int(wrap_px)), cursor="hand2")
@@ -2028,8 +2044,9 @@ class App:
             lbl.bind("<MouseWheel>", self._und_wheel, add="+")
         except Exception:
             pass
-        # 容器宽度变化（拖动分隔条）后重新按新宽度折行
-        self._auto_wrap(lbl, pad=24 if side == "top" else 12)
+        # 容器宽度变化（拖动分隔条）后重新按新宽度折行；网格内用固定宽度不绑
+        if not fixed_wrap:
+            self._auto_wrap(lbl, pad=24 if side == "top" else 12)
 
     @staticmethod
     def _wrap_text_px(text, max_px, font):
