@@ -764,7 +764,9 @@ class App:
         # 绑到 _schedule_reflow，而 _reflow_tier 自己销毁重建子胶囊又触发
         # Configure → 自激循环（日志实测每秒 30 次），主线程被反复打断。
         self._kw_canvas.bind("<Configure>", lambda e: self._schedule_reflow(), add="+")
-        self._kw_grid.columnconfigure(0, weight=1)
+        # v2.12.29：四档关键词改 4×1 横排格子铺满宽度（原单列右侧留白）
+        for c in range(4):
+            self._kw_grid.columnconfigure(c, weight=1, uniform="kwcol")
 
         def _on_kw_wheel(e):
             try:
@@ -795,28 +797,31 @@ class App:
         self._kw_canvas.pack(side="left", fill="both", expand=True)
         kw_sb.pack(side="right", fill="y")
 
-        # 四档卡片：单列；标题 Pill 注明档名 + 灰字注明"是什么"
+        # 四档卡片：4×1 横排格子；标题 Pill 注明档名 + 灰字注明"是什么"
         self.kw_chips = {}
         self._tier_head_rows = {}
         self._tier_cards = {}
         self._tier_rows = {}
+        self._tier_cols = {}
         # v2.12.14 还原旧布局：四档关键词在上，毛利率卡在下
         # v2.12.26：卖家精灵数据词档已随在线功能一并移除
         for idx, (tier, label, sub, bg, fg, acc) in enumerate((
-            ("precise", "精准词",   "是什么：标题原文里直接定位这个产品的搜索词", C_TP_BG, C_TP_FG, "#1f6f3a"),
-            ("main",    "主宽词",   "是什么：同类品 / 品类 / 材质的宽泛词",       C_TM_BG, C_TM_FG, "#205494"),
-            ("related", "相关词",   "是什么：标题里其余搜索词（型号/数量/特征）", C_TR_BG, C_TR_FG, "#a95518"),
-            ("similar", "同功能词", "是什么：读懂产品后同类替代品的其它叫法",     C_TS_BG, C_TS_FG, "#6b46b8"),
+            ("precise", "精准词",   "标题原文直接定位产品的搜索词", C_TP_BG, C_TP_FG, "#1f6f3a"),
+            ("main",    "主宽词",   "同类品 / 品类 / 材质宽泛词",   C_TM_BG, C_TM_FG, "#205494"),
+            ("related", "相关词",   "其余词（型号 / 数量 / 特征）", C_TR_BG, C_TR_FG, "#a95518"),
+            ("similar", "同功能词", "同类替代品的其它叫法",         C_TS_BG, C_TS_FG, "#6b46b8"),
         )):
             tier_card = tk.Frame(
                 self._kw_grid, bg=bg,
                 highlightthickness=1, highlightbackground=C_BORDER,
                 padx=10, pady=6,
             )
-            card_row = idx  # 四档在上(row0-3)、毛利率(row4)
-            tier_card.grid(row=card_row, column=0, sticky="ew", pady=(0, 10))
+            card_row, card_col = 0, idx  # 4×1：四档横排在同一行，各占一列
+            tier_card.grid(row=card_row, column=card_col, sticky="nsew",
+                           padx=(0, 10), pady=(0, 10))
             self._tier_cards[tier] = tier_card
             self._tier_rows[tier] = card_row
+            self._tier_cols[tier] = card_col
 
             # 档内标题行：胶囊标签（acc 深底白字）+ 灰字说明
             head_row = tk.Frame(tier_card, bg=bg)
@@ -1567,34 +1572,31 @@ class App:
         except Exception:
             inner_w = 0
         if inner_w < 200:
-            inner_w = 1000  # v2.12.28 上下布局后理解列为全宽，兜底取宽值
+            inner_w = 1560  # 上下布局后理解列为全宽，兜底按全宽取值
 
-        # ---- v2.12.28 分组与渲染顺序（用户指定）：
-        #   ① 最顶上：首排 5 列 = 是什么/尺寸/标价/重量/ASIN
-        #   ② 往后：首图+产品介绍卡（含用在哪里/还能用在/商品链接）
-        #   ③ mid 4列 = 干什么用的/替代品/包含组件/客户评价
-        #   ④ pair 2列 = 变体规格/选品建议
-        #   ⑤ 独占整行 = 客户差评 / 差评改善建议
-        top_items: list[tuple[str, str, str]] = []
-        mid_items: list[tuple[str, str, str]] = []
-        pair_items: list[tuple[str, str, str]] = []
+        # ---- v2.12.29 四排布局（用户 12-15 指定）：
+        #   首图按原始比例显示在最顶（多大图片就多大，不裁正方形）
+        #   排1(5列)：是什么/干什么用/用在哪里/还能用/替代品
+        #   排2(5列)：页面标价/尺寸大小/产品重量/客户评价/ASIN
+        #   排3(4列)：变体规格/差评改善建议/选品建议/商品链接
+        #   排4(整行)：产品介绍
+        rows: list[list[tuple[str, str, str]]] = [[], [], []]
 
-        def add_short(label, text, fg, dest="mid"):
+        def add(row_idx, label, text, fg):
             text = (text or "").strip()
             if text:
-                {"top": top_items, "mid": mid_items,
-                 "pair": pair_items}[dest].append((label, text, fg))
+                rows[row_idx].append((label, text, fg))
 
-        def field_row(label, text, fg):
-            """长字段：独占整行。"""
+        def field_row(label, text, fg, parent=None, width=None):
+            """长字段：独占整行（parent/width 用于放进图片右侧列）。"""
             text = (text or "").strip()
             if not text:
                 return
-            row = self._und_mini_card(body)
-            Pill(row, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                 padx=8, pady=2).widget.pack(side="top", anchor="w")
-            self._plain_text(row, text, wrap_px=inner_w - 24,
-                             pady=(6, 0), side="top")
+            row = self._und_mini_card(parent or body)
+            Pill(row, label, C_UND_ACC, "#ffffff", _FONTS.f["chip"],
+                 padx=5, pady=1).widget.pack(side="top", anchor="w")
+            self._plain_text(row, text, wrap_px=(width or inner_w) - 24,
+                             pady=(6, 0), side="top", fixed_wrap=(parent is not None))
 
         # 短字段网格：grid + uniform 严格等宽，wrap 固定不反馈（否则两列参差）。
         # parent/avail：放进指定容器（首排与首图并排时用），缺省独占整行。
@@ -1614,69 +1616,55 @@ class App:
                                 highlightbackground=C_BORDER, padx=9, pady=8)
                 cell.grid(row=r, column=c, sticky="nsew", padx=(0, gap), pady=(0, gap))
                 cell.bind("<MouseWheel>", self._und_wheel, add="+")
-                Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                     padx=8, pady=2).widget.pack(side="top", anchor="w")
+                Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["chip"],
+                     padx=5, pady=1).widget.pack(side="top", anchor="w")
                 self._plain_text(cell, text, wrap_px=col_w - 26,
                                  pady=(6, 0), side="top", fixed_wrap=True)
 
-        # ① 收集并渲染首排 6 列（是什么/尺寸/标价/重量/ASIN/干什么用的）
-        add_short("是什么", fields["what"], C_UND_ACC, dest="top")
-        # 尺寸：只显示详情页尺寸，且只换算成厘米
+        # 收集 4 排字段
+        # 排1：产品 / 用途 / 场景 / 拓展 / 替代
+        add(0, "产品", fields["what"], C_UND_ACC)
+        add(0, "用途", fields["use"], C_UND_ACC)
+        add(0, "场景", fields["where"], C_UND_ACC)
+        add(0, "拓展", fields["more"], C_UND_ACC)
+        add(0, "替代", fields["alt"], C_UND_ACC)
+
+        # 排2：价格 / 尺寸 / 重量 / 评价 / ASIN
+        if price:
+            price_num = self._only_number(price)
+            if price_num:
+                add(1, "价格", price_num, "#a95518")
         dim_text = self._dimensions_only_cm(dimensions) if dimensions else ""
         if not dim_text:
             dim_text = self._dimensions_only_cm(fields["size"])
         if dim_text:
-            add_short("尺寸大小", dim_text, "#a95518", dest="top")
-        # 页面标价：只要数字
-        if price:
-            price_num = self._only_number(price)
-            if price_num:
-                add_short("页面标价", price_num, "#a95518", dest="top")
-        # 产品重量进首排
+            add(1, "尺寸", dim_text, "#a95518")
         if extras.get("weight"):
-            add_short("产品重量", str(extras["weight"]).strip(), "#a95518", dest="top")
+            wt_g = self._weight_to_grams(str(extras["weight"]).strip())
+            if wt_g:
+                add(1, "重量", wt_g, "#a95518")
+        rt = extras.get("ratings") or {}
+        if rt.get("avg") or rt.get("count"):
+            rate_txt = f"{rt.get('avg', '—')} 星 · {rt.get('count', '0')} 条评价"
+            add(1, "评价", rate_txt, "#a95518")
         asin_val = str(extras.get("asin", "") or "").strip()
         if asin_val:
-            add_short("ASIN", asin_val, "#6b4fa0", dest="top")
+            add(1, "ASIN", asin_val, "#6b4fa0")
 
-        # ① 第一排 = 首图（左）+ 首排 5 列（右上）+ 产品介绍（右下，填补空白）
-        self._und_image_ref = None  # 防 GC
-        self._und_image_url = (image_url or "").strip()
-        row1 = tk.Frame(body, bg=C_PAGE)
-        row1.pack(fill="x")
-        img_card = tk.Frame(row1, bg=C_CARD, highlightthickness=1,
-                            highlightbackground=C_BORDER, padx=10, pady=8)
-        img_card.pack(side="left", padx=(0, 8), pady=(0, 8), anchor="n")
-        img_card.bind("<MouseWheel>", self._und_wheel, add="+")
-        img_holder = tk.Frame(img_card, bg=C_CARD, width=180, height=180)
-        img_holder.pack(side="left", anchor="n")
-        img_holder.pack_propagate(False)
-        self._und_click_after = None  # 单击延迟复制定时器（双击时取消）
-        if self._und_image_url:
-            photo = self._load_web_image(self._und_image_url, size=(180, 180))
-            if photo:
-                self._und_image_ref = photo
-                lbl = tk.Label(img_holder, image=photo, bg=C_CARD, cursor="hand2")
-                lbl.pack(anchor="w")
-                # 单击=复制图片（延迟 260ms），双击=看大图（取消单击）
-                lbl.bind("<Button-1>", self._on_und_image_click)
-                lbl.bind("<Double-Button-1>", self._on_und_image_double)
-                lbl.bind("<MouseWheel>", self._und_wheel, add="+")
-            else:
-                tk.Label(img_holder, text="首图加载失败\n（点我重试）", bg=C_CARD,
-                         fg=C_SUB, font=_FONTS.f["sub"], cursor="hand2",
-                         width=18).pack(anchor="w")
-        else:
-            tk.Label(img_holder, text="无首图", bg=C_CARD, fg=C_SUB,
-                     font=_FONTS.f["sub"], width=18, height=10).pack(anchor="w")
+        # 排3：规格 / 改善建议 / 选品建议 / 链接
+        var = extras.get("variants") or {}
+        if var.get("count"):
+            var_txt = f"{var['count']} 种：" + ", ".join(
+                str(v) for v in var.get("values", []))
+            add(2, "规格", var_txt, C_UND_ACC)
+        review_advice = str(und.get("review_advice", "") or "").strip()
+        add(2, "改善建议", review_advice, C_SUCCESS)
+        add(2, "选品建议", fields["advice"], C_SUCCESS)
+        url_val = str(extras.get("url", "") or "").strip()
+        if url_val:
+            add(2, "链接", url_val, C_BRAND)
 
-        # 右侧列：上 = 首排 6 列，下 = 产品介绍（填满图右侧空间）
-        right_col = tk.Frame(row1, bg=C_PAGE)
-        right_col.pack(side="left", fill="both", expand=True)
-        render_short_grid(top_items, 5, "topcol", parent=right_col,
-                          avail=inner_w - 180 - 24)
-
-        # ② 产品介绍横排格子（产品介绍/用在哪里/还能用在，用户 v2.12.28 指定）
+        # 排4：产品介绍（独占整行）
         intro_text = ""
         intro_zh = str(und.get("intro_zh", "") or "").strip()
         if intro_zh:
@@ -1685,70 +1673,85 @@ class App:
         elif pinfo:
             _lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
             intro_text = "；".join(_lines)
-        intro_items: list[tuple[str, str, str]] = []
+
+        # ---- 渲染：左侧首图（原始比例）+ 右侧 4 排 ----
+        main_row = tk.Frame(body, bg=C_PAGE)
+        main_row.pack(fill="x")
+
+        # 先放左右两个容器（左窄右宽），右列先渲染，图片后按右列高度缩放填满
+        img_col = tk.Frame(main_row, bg=C_PAGE)
+        img_col.pack(side="left", fill="y", anchor="n", padx=(0, 8), pady=(0, 8))
+        right_col = tk.Frame(main_row, bg=C_PAGE)
+        right_col.pack(side="left", fill="both", expand=True)
+
+        # 右列：前两排在图片右侧
+        right_w = max(300, inner_w - 320)  # 预留左侧图片列 300px + padding
+        render_short_grid(rows[0], 5, "r1", parent=right_col, avail=right_w)
+        render_short_grid(rows[1], 5, "r2", parent=right_col, avail=right_w)
+
+        # 第三/四排（及客户差评）：跳出左右分栏，占满整行宽度（图片下方区域延长）
+        render_short_grid(rows[2], 4, "r3", avail=inner_w)
         if intro_text:
-            intro_items.append(("产品介绍", intro_text, C_UND_ACC))
-        if fields["where"].strip():
-            intro_items.append(("用在哪里", fields["where"].strip(), C_UND_ACC))
-        if fields["more"].strip():
-            intro_items.append(("还能用在", fields["more"].strip(), C_UND_ACC))
-        render_short_grid(intro_items, 3, "introcol", parent=right_col,
-                          avail=inner_w - 180 - 24)
+            field_row("产品介绍", intro_text, C_UND_ACC)
 
-        # ④ 商品链接格子（与其他字段格子同样式，点击复制整条链接）
-        url_val = str(extras.get("url", "") or "").strip()
-        if url_val:
-            link_card = self._und_mini_card(body)
-            Pill(link_card, "商品链接", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                 padx=8, pady=2).widget.pack(side="left", padx=(0, 8))
-            link_lbl = tk.Label(link_card, text=url_val, bg=C_CARD, fg=C_BRAND,
-                                font=_FONTS.f["sub"], cursor="hand2")
-            link_lbl.pack(side="left", fill="x", expand=True)
-            link_lbl.bind("<MouseWheel>", self._und_wheel, add="+")
-            link_lbl.bind(
-                "<Button-1>",
-                lambda e, u=url_val: self._copy_to_clipboard(u, note="✓ 已复制商品链接"))
-
-        # ③ pair 行（变体规格 + 选品建议）：变体在前
-        var = extras.get("variants") or {}
-        if var.get("count"):
-            var_txt = f"共 {var['count']} 种规格（{var.get('dim', '变体')}）：" + ", ".join(
-                str(v) for v in var.get("values", []))
-            add_short("变体规格", var_txt, C_UND_ACC, dest="pair")
-        add_short("选品建议", fields["advice"], C_SUCCESS, dest="pair")
-
-        # ④ mid 行（干什么用的 + 替代品 + 包含组件 + 客户评价；干什么用的排在下面这排）
-        add_short("干什么用", fields["use"], C_UND_ACC, dest="mid")
-        add_short("替代品", fields["alt"], C_UND_ACC, dest="mid")
-        if extras.get("components"):
-            add_short("包含组件", str(extras["components"]).strip(), C_UND_ACC, dest="mid")
-        rt = extras.get("ratings") or {}
-        if rt.get("avg") or rt.get("count"):
-            rate_txt = f"平均 {rt.get('avg', '—')} 星 · {rt.get('count', '0')} 条评价"
-            add_short("客户评价", rate_txt, "#a95518", dest="mid")
-
-        render_short_grid(mid_items, 4, "midcol")
-        render_short_grid(pair_items, 2, "paircol")
-
-        # 长字段：客户差评、差评改善建议独占整行
+        # 客户差评：保留为独占整行（未列入用户指定 4 排，但信息重要）
         rev = extras.get("reviews") or {}
         neg = rev.get("negative") or []
         if neg:
             neg_lines = []
             for item in neg[:5]:
                 star = str(item.get("stars", "?"))
-                # 注意：不能用 body 做临时变量名——会覆盖外层 body（理解列容器 Frame），
-                # 之后 field_row 闭包里 _und_mini_card(body) 会拿到 str 而崩溃
                 rev_body = re.sub(r"\s+", " ", str(item.get("body", "")))[:180]
                 neg_lines.append(f"[{star}星] {rev_body}")
-            field_row("客户差评", "\n".join(neg_lines), "#c0392b")
-        review_advice = str(und.get("review_advice", "") or "").strip()
-        if review_advice:
-            field_row("差评改善建议", review_advice, C_SUCCESS)
+            field_row("差评", "\n".join(neg_lines), "#c0392b")
+
+        # 首图按左列固定宽度等比缩放，填满左侧区域（真实产品图多为方图，正好填满）
+        img_box_w = 300
+        self._und_image_ref = None  # 防 GC
+        self._und_image_url = (image_url or "").strip()
+        self._und_click_after = None
+        if self._und_image_url:
+            photo = self._load_web_image(self._und_image_url, fit_w=img_box_w)
+            if photo:
+                self._und_image_ref = photo
+                img_card = self._und_mini_card(img_col)
+                img_card.bind("<MouseWheel>", self._und_wheel, add="+")
+                lbl = tk.Label(img_card, image=photo, bg=C_CARD, cursor="hand2")
+                lbl.pack(side="top", anchor="w")
+                lbl.bind("<Button-1>", self._on_und_image_click)
+                lbl.bind("<Double-Button-1>", self._on_und_image_double)
+                lbl.bind("<MouseWheel>", self._und_wheel, add="+")
+            else:
+                fail_card = self._und_mini_card(img_col)
+                tk.Label(fail_card, text="首图加载失败\n（点我重试）", bg=C_CARD,
+                         fg=C_SUB, font=_FONTS.f["sub"], cursor="hand2",
+                         width=18).pack(anchor="w")
+        else:
+            noimg = self._und_mini_card(img_col)
+            tk.Label(noimg, text="无首图", bg=C_CARD, fg=C_SUB,
+                     font=_FONTS.f["sub"], width=18, height=10).pack(anchor="w")
 
         # 回到顶部（新一轮结果从图片开始看）
         try:
             self._und_canvas.yview_moveto(0)
+        except Exception:
+            pass
+
+        # 理解列高度自适应内容：内容少则收缩消除大片空白，内容多则给足空间。
+        # 用 after_idle 延后测量（此时控件已完成布局），上限为窗口可用高度的一半。
+        self.root.after_idle(self._fit_und_height)
+
+    def _fit_und_height(self):
+        """把理解列分隔条调到刚好包住内容（消除内容下方的空白区）。"""
+        try:
+            pw = self._und_wrap.master  # content PanedWindow
+            pw.update_idletasks()
+            # 内容理想高度 = 子控件请求高度之和 + 面板 padding
+            content_h = sum(w.winfo_reqheight() for w in self._und_inner.winfo_children())
+            target = max(180, min(int(content_h) + 24, int(pw.winfo_height() * 0.62)))
+            cur = pw.sash_coord(0)[1]
+            if abs(cur - target) > 12:
+                pw.sash_place(0, 0, target)
         except Exception:
             pass
 
@@ -1855,6 +1858,30 @@ class App:
         return m.group(1).replace(",", "") if m else ""
 
     @staticmethod
+    def _weight_to_grams(text: str) -> str:
+        """重量统一换算成克：3.2 ounces → '91 克'；500 g → '500 克'；1.5 lb → '680 克'。"""
+        s = str(text or "").strip()
+        m = re.search(r"(\d[\d,]*(?:\.\d+)?)", s)
+        if not m:
+            return ""
+        try:
+            val = float(m.group(1).replace(",", ""))
+        except ValueError:
+            return ""
+        low = s.lower()
+        if "lb" in low or "磅" in s:
+            grams = val * 453.592
+        elif "oz" in low or "ounce" in low or "盎司" in s:
+            grams = val * 28.3495
+        elif "kg" in low or "千克" in s or "公斤" in s:
+            grams = val * 1000
+        else:
+            grams = val  # 默认按克
+        if grams >= 1000:
+            return f"{grams / 1000:.2f} 千克".rstrip("0").rstrip(".")
+        return f"{grams:.0f} 克"
+
+    @staticmethod
     def _dimensions_only_cm(text: str) -> str:
         """尺寸只显示一个、只用厘米：'16.93 x 4.33 x 4.33 英寸' → '43 x 11 x 11 厘米'。"""
         s = (text or "").strip()
@@ -1888,14 +1915,30 @@ class App:
             # 代理不通时再直连一次（有些网络环境直连反而可用）
             return requests.get(url, timeout=timeout, headers=headers)
 
-    def _load_web_image(self, url: str, size=(140, 140)):
-        """下载首图并缩放为 PhotoImage（主线程调用，tk 图片对象需主线程创建）。"""
+    def _load_web_image(self, url: str, size=(140, 140), natural: bool = False,
+                        fit_h: int = 0, fit_w: int = 0):
+        """下载首图并缩放为 PhotoImage（主线程调用，tk 图片对象需主线程创建）。
+        natural=True：按原始宽高比，不裁正方形；
+        fit_h>0：按目标高等比缩放；fit_w>0：按目标宽等比缩放（用于填满左列）。"""
         try:
             r = self._image_http_get(url)
             if r.status_code != 200 or not r.content:
                 return None
             im = Image.open(io.BytesIO(r.content)).convert("RGB")
-            im.thumbnail(size, Image.LANCZOS)
+            if fit_w and fit_w > 0:
+                h = max(1, int(im.height * fit_w / im.width))
+                im = im.resize((fit_w, h), Image.LANCZOS)
+            elif fit_h and fit_h > 0:
+                ratio = fit_h / im.height
+                new_w = int(im.width * ratio)
+                if new_w > 480:  # 宽度封顶，避免横图撑爆左列
+                    new_w = 480
+                    fit_h = max(1, int(im.height * 480 / im.width))
+                im = im.resize((new_w, fit_h), Image.LANCZOS)
+            elif natural:
+                im.thumbnail((480, 480), Image.LANCZOS)
+            else:
+                im.thumbnail(size, Image.LANCZOS)
             return ImageTk.PhotoImage(im)
         except Exception as e:
             self.log.warning(f"首图下载失败: {e}")
@@ -2106,8 +2149,9 @@ class App:
         card = self._tier_cards.get(tier)
         if card is not None and not card.winfo_ismapped():
             try:
-                card.grid(row=self._tier_rows.get(tier, 0), column=0,
-                          sticky="ew", pady=(0, 10))
+                card.grid(row=self._tier_rows.get(tier, 0),
+                          column=self._tier_cols.get(tier, 0),
+                          sticky="nsew", padx=(0, 10), pady=(0, 10))
             except Exception:
                 pass
         # 关键词展示文字先按可用宽折行（长英文词组在胶囊内换行，不裁边、显示全面）
