@@ -1079,11 +1079,21 @@ class App:
                  text="粘贴标题或链接后\n这里显示 AI 读懂的产品信息\n（图片 / 用途 / 尺寸 / 建议）",
                  ).pack(pady=(self._und_wrap.winfo_height() // 3 or 80, 0))
 
-    def _und_mini_card(self, parent):
-        """理解列内的小白卡：每个字段/图片/产品介绍独立一张，卡间灰缝隔开。"""
+    def _und_mini_card(self, parent, in_grid=False, grid_w=0):
+        """理解列内的小白卡：每个字段/图片/产品介绍独立一张，卡间灰缝隔开。
+
+        v2.12.24：in_grid=True 时按固定宽度放进多列容器（短字段排一排），
+        否则整行独占（长字段/图片/产品介绍）。
+        """
         card = tk.Frame(parent, bg=C_CARD, highlightthickness=1,
                         highlightbackground=C_BORDER, padx=10, pady=8)
-        card.pack(fill="x", pady=(0, 8))
+        if in_grid:
+            # 两格 expand=True 自动各占行宽一半；不设固定宽+propagate，
+            # 否则与 expand 冲突导致某格塌陷或内容被裁。
+            card.pack(side="left", fill="both", expand=True,
+                      padx=(0, 8), pady=(0, 8))
+        else:
+            card.pack(fill="x", pady=(0, 8))
         try:
             card.bind("<MouseWheel>", self._und_wheel, add="+")
         except Exception:
@@ -1891,8 +1901,17 @@ class App:
             self._plain_text(intro_holder, _txt,
                              wrap_px=inner_w - 210, pady=(4, 0), side="top")
 
-        # ---- 理解字段：标签独占一行，内容在下面接着排 ----
+        # ---- v2.12.24：短字段两两一排（网格），长字段独占整行 ----
+        # 先把短字段收集到 short_items，最后统一按 2 列排版；长字段直接整行渲染。
+        short_items: list[tuple[str, str, str]] = []   # (label, text, fg)
+
+        def add_short(label, text, fg):
+            text = (text or "").strip()
+            if text:
+                short_items.append((label, text, fg))
+
         def field_row(label, text, fg):
+            """长字段：独占整行。"""
             text = (text or "").strip()
             if not text:
                 return
@@ -1902,43 +1921,55 @@ class App:
             self._plain_text(row, text, wrap_px=inner_w - 24,
                              pady=(6, 0), side="top")
 
-        field_row("是什么", fields["what"], C_UND_ACC)
-        field_row("干什么用", fields["use"], C_UND_ACC)
-        # 尺寸：v2.12.16 只显示一个——详情页尺寸，且只换算成厘米。
-        # 不再显示大模型给的 size（可能是英寸/估算值），也不再双份展示。
+        add_short("是什么", fields["what"], C_UND_ACC)
+        add_short("干什么用", fields["use"], C_UND_ACC)
+        # 尺寸：只显示详情页尺寸，且只换算成厘米
         dim_text = self._dimensions_only_cm(dimensions) if dimensions else ""
         if not dim_text:
             dim_text = self._dimensions_only_cm(fields["size"])
         if dim_text:
-            field_row("尺寸大小", dim_text, "#a95518")
-        # 页面标价：用户要求只要数字，不要货币符号/人民币换算/多余文字
+            add_short("尺寸大小", dim_text, "#a95518")
+        # 页面标价：只要数字
         if price:
             price_num = self._only_number(price)
             if price_num:
-                field_row("页面标价", price_num, "#a95518")
-        # where / more 已移到顶部卡（跟首图+产品介绍同排），这里不再重复
-        field_row("选品建议", fields["advice"], C_SUCCESS)
-        field_row("替代品", fields["alt"], C_UND_ACC)
+                add_short("页面标价", price_num, "#a95518")
+        # where / more 已移到顶部卡，这里不再重复
+        add_short("选品建议", fields["advice"], C_SUCCESS)
+        add_short("替代品", fields["alt"], C_UND_ACC)
 
-        # ---- v2.12.22：ASIN / 重量 / 组件 / 变体 / 客户评价 / 差评改善 ----
-        # 重量：ounces/g 原样展示（详情页标注）
+        # v2.12.22 新增字段：短值进网格，长值独占行
         if extras.get("weight"):
-            field_row("产品重量", str(extras["weight"]).strip(), "#a95518")
+            add_short("产品重量", str(extras["weight"]).strip(), "#a95518")
         asin_val = str(extras.get("asin", "") or "").strip()
         if asin_val:
-            field_row("ASIN", asin_val, "#6b4fa0")
+            add_short("ASIN", asin_val, "#6b4fa0")
         if extras.get("components"):
-            field_row("包含组件", str(extras["components"]).strip(), C_UND_ACC)
+            add_short("包含组件", str(extras["components"]).strip(), C_UND_ACC)
         var = extras.get("variants") or {}
         if var.get("count"):
             var_txt = f"共 {var['count']} 种规格（{var.get('dim', '变体')}）：" + ", ".join(
                 str(v) for v in var.get("values", []))
-            field_row("变体规格", var_txt, C_UND_ACC)
+            add_short("变体规格", var_txt, C_UND_ACC)
         rt = extras.get("ratings") or {}
         if rt.get("avg") or rt.get("count"):
             rate_txt = f"平均 {rt.get('avg', '—')} 星 · {rt.get('count', '0')} 条评价"
-            field_row("客户评价", rate_txt, "#a95518")
-        # 差评原文（1-3 星）：让用户看到具体客户反馈
+            add_short("客户评价", rate_txt, "#a95518")
+
+        # 短字段网格：两列，每行一个 row Frame；每格宽度 = (列宽 - 间距)/2
+        if short_items:
+            col_w = max(120, (inner_w - 8) // 2)
+            for i in range(0, len(short_items), 2):
+                grid_row = tk.Frame(body, bg=C_PAGE)
+                grid_row.pack(fill="x")
+                for label, text, fg in short_items[i:i + 2]:
+                    cell = self._und_mini_card(grid_row, in_grid=True, grid_w=col_w)
+                    Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                         padx=8, pady=2).widget.pack(side="top", anchor="w")
+                    self._plain_text(cell, text, wrap_px=col_w - 24,
+                                     pady=(6, 0), side="top")
+
+        # 长字段：客户差评、差评改善建议独占整行
         rev = extras.get("reviews") or {}
         neg = rev.get("negative") or []
         if neg:
@@ -1948,7 +1979,6 @@ class App:
                 body = re.sub(r"\s+", " ", str(item.get("body", "")))[:180]
                 neg_lines.append(f"[{star}星] {body}")
             field_row("客户差评", "\n".join(neg_lines), "#c0392b")
-        # 差评改善建议：LLM 基于抓到的 1-3 星差评给出（prompt 新增 review_advice）
         review_advice = str(und.get("review_advice", "") or "").strip()
         if review_advice:
             field_row("差评改善建议", review_advice, C_SUCCESS)
