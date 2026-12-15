@@ -188,28 +188,3 @@ def set_window_geometry(geometry: str):
     cfg["window_geometry"] = g
     save_config(cfg)
 
-
-# ------------------------------------------------------------- 毛利率试算预设 ----
-# 毛利率试算卡的成本输入（采购价/头程/FBA费/佣金比例/汇率）——
-# 记住上次输入，下次打开软件不用重填。
-
-_SS_COST_KEYS = ("price", "purchase", "freight", "fba", "commission", "fx")
-
-
-def get_margin_preset() -> dict:
-    cfg = load_config()
-    preset = cfg.get("margin_preset")
-    out = {}
-    if isinstance(preset, dict):
-        for k in _SS_COST_KEYS:
-            try:
-                out[k] = str(preset.get(k, ""))
-            except Exception:
-                pass
-    return out
-
-
-def set_margin_preset(preset: dict):
-    cfg = load_config()
-    cfg["margin_preset"] = {k: str(preset.get(k, "")) for k in _SS_COST_KEYS}
-    save_config(cfg)

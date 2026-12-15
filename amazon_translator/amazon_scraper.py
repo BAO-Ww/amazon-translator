@@ -260,39 +260,56 @@ def _get_page_html(url_or_asin: str, timeout: float = 10.0):
 
 
 def _extract_title(soup) -> str:
-    """从页面里识别产品标题（三层兜底 + 反爬假标题识别）。
+    """从页面里识别产品标题（多层兜底 + 反爬假标题识别）。
 
-    v2.12.27 修复"标题没读全面"：#productTitle 可能被页面 JS 改写成
-    当前变体的短标题，或精简版页面只渲染了一部分；og:title 是 Amazon
-    官方完整产品名。两者都取，取更长的那个，避免拿到残缺标题。
+    v2.12.28 修复"标题只抓到第一段"：
+    - #productTitle 可能被变体 JS 改写成短标题，或精简页只渲染一部分；
+    - og:title 是 Amazon 官方"品牌+品名"短版（不含卖点尾巴）；
+    - ld+json (Product schema) 的 name 几乎总是完整标题（服务端渲染，不受
+      页面 JS/精简版影响）；
+    - <title> 标签也是完整标题（"完整标题 : 品类 : Amazon.com"格式）。
+    策略：productTitle / og:title / ld+json name 三个候选都取、取最长的；
+    都失败时 <title> 兜底（取第一个 " : " 分段）。
     """
+    candidates: list[str] = []
+
     el = soup.select_one("#productTitle")
-    title = el.get_text(strip=True) if el else ""
-    _title_src = "productTitle" if title else ""
+    if el:
+        candidates.append(el.get_text(strip=True))
 
     og = soup.find("meta", attrs={"property": "og:title"})
-    og_title = og["content"].strip() if (og and og.get("content")) else ""
-    # 两个候选都有效时取更长的（og:title 几乎总是完整官方名）
-    if og_title and (not title or len(og_title) > len(title)):
-        if title:
-            print(f"[title] #productTitle({len(title)}) < og:title({len(og_title)}), 用 og:title",
-                  flush=True)
-        title = og_title
-        _title_src = "og:title"
+    if og and og.get("content"):
+        candidates.append(og["content"].strip())
+
+    # ld+json Product schema 的 name（完整标题，最可靠的兜底来源）
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        try:
+            data = json.loads(script.string or script.get_text() or "")
+        except Exception:
+            continue
+        items = data if isinstance(data, list) else [data]
+        for d in items:
+            if isinstance(d, dict) and d.get("@type") in ("Product", "ItemList") \
+                    and isinstance(d.get("name"), str):
+                candidates.append(d["name"].strip())
+
+    # 反爬假标题过滤（Amazon.com / Spend less. Smile more.）
+    candidates = [c for c in candidates if c and not (
+        re.match(r"^Amazon\.com(\s*[\.\-:].*)?$", c, re.I)
+        or "spend less" in c.lower())]
+
+    title = max(candidates, key=len) if candidates else ""
+    if title:
+        print(f"[title] len={len(title)} candidates={[len(c) for c in candidates]}",
+              flush=True)
 
     if not title and soup.title and soup.title.string:
-        title = soup.title.string.strip()
-        title = re.sub(r"\s*[\-:|]\s*Amazon\.com.*$", "", title, flags=re.I).strip()
-        _title_src = "page-title"
+        # <title> 格式："完整标题 : 品类 : Amazon.com" —— 取第一个 " : " 分段
+        raw = soup.title.string.strip()
+        seg = re.split(r"\s+:\s+", raw)[0].strip()
+        if len(seg) >= 10:
+            title = seg
 
-    # Amazon 反爬场景：会把 #productTitle 注入成 "Amazon.com" / "Amazon.com. Spend less. Smile more."
-    # 这种不是产品标题，必须识别并丢弃，引导用户手动粘贴
-    if title:
-        if re.match(r"^Amazon\.com(\s*[\.\-:].*)?$", title, re.I) or "spend less" in title.lower():
-            title = ""
-
-    if title:
-        print(f"[title] src={_title_src or 'unknown'} len={len(title)}", flush=True)
     return title
 
 
@@ -886,6 +903,14 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
                 "variants": _extract_variants(soup, html),
                 "ratings": _extract_ratings(soup),
             })
+            # v2.12.28：规范化商品链接（用户要在界面留着复制）
+            m_tld = re.search(r"(?:www\.|smile\.)?amazon\.([a-z]{2,3}(?:\.[a-z]{2})?)",
+                              url_or_asin, re.I)
+            tld = m_tld.group(1).lower() if m_tld else "com"
+            if asin:
+                extras_out["url"] = f"https://www.amazon.{tld}/dp/{asin}"
+            elif str(url_or_asin).lower().startswith("http"):
+                extras_out["url"] = str(url_or_asin).strip()
         except Exception:
             pass
         if with_reviews:

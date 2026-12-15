@@ -24,7 +24,6 @@ from .keywords import extract_keywords_tiered
 from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
 from .webview_fetcher import configure_proxy
 from .llm import LLMClient
-from .margin import calc_margin, parse_price_usd  # 毛利率本地试算（卖家精灵在线功能已移除）
 from . import config as app_config
 from . import __version__
 from .updater import (
@@ -63,7 +62,7 @@ _CHIP_PILL_BG = {
 }
 # 产品理解卡配色（白底）
 C_UND_BG = "#ffffff"; C_UND_ACC = "#2b6fd6"
-C_UND_W = 560  # 产品理解竖列固定宽（用户令放宽）
+C_UND_H = 560  # 产品理解竖列初始高（v2.12.28 上下布局，可拖分隔条调整）
 
 # ===================== 自绘进度条 =====================
 class _ProgressBar(tk.Frame):
@@ -715,7 +714,24 @@ class App:
         kw_root = tk.Frame(parent, bg=C_PAGE)
         kw_root.pack(fill="both", expand=True, padx=0, pady=(2, 4))
 
-        head = tk.Frame(kw_root, bg=C_PAGE)
+        # v2.12.28：改为上下布局——产品理解在上，关键词卡片放下来（下方）。
+        #   中间横向分隔条可拖拽调高度（v2.12.14 全面板可拉伸）。
+        content = tk.PanedWindow(
+            kw_root, orient="vertical", bg=C_BORDER_FT,
+            sashwidth=8, sashrelief="flat", bd=0,
+        )
+        content.pack(fill="both", expand=True)
+
+        # ---- 上：产品理解竖列（初始高，内部可滚动，拖动分隔条可调高）----
+        self._und_wrap = tk.Frame(content, bg=C_PAGE)
+        content.add(self._und_wrap, height=C_UND_H, stretch="always")
+        self._build_und_column(self._und_wrap)
+
+        # ---- 下：关键词卡片列（全宽；标题行放关键词区顶部）----
+        self._kw_wrap = tk.Frame(content, bg=C_PAGE)
+        content.add(self._kw_wrap, stretch="always")
+
+        head = tk.Frame(self._kw_wrap, bg=C_PAGE)
         head.pack(fill="x", pady=(2, 4))
         tk.Label(head, text="产品关键词", bg=C_PAGE, fg=C_TEXT,
                  font=_FONTS.f["head"]).pack(side="left")
@@ -730,23 +746,6 @@ class App:
         self._copy_all_lbl.bind("<Enter>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND_PR))
         self._copy_all_lbl.bind("<Leave>", lambda e: self._copy_all_lbl.configure(fg=C_BRAND))
 
-        # 左右分区：左=产品理解竖列，右=关键词卡片列
-        #   中间横向分隔条可拖拽调宽度（v2.12.14 全面板可拉伸）
-        content = tk.PanedWindow(
-            kw_root, orient="horizontal", bg=C_BORDER_FT,
-            sashwidth=8, sashrelief="flat", bd=0,
-        )
-        content.pack(fill="both", expand=True)
-
-        # ---- 左：产品理解竖列（初始宽，内部可滚动，拖动分隔条可调宽）----
-        self._und_wrap = tk.Frame(content, bg=C_PAGE)
-        content.add(self._und_wrap, width=C_UND_W, stretch="always")
-        self._build_und_column(self._und_wrap)
-
-        # ---- 右：卡片竖排（v2.12.12 加了数据词+毛利率卡，总高可超窗口：
-        #      整列放进可滚动画布，滚轮跟随指针位置生效）----
-        self._kw_wrap = tk.Frame(content, bg=C_PAGE)
-        content.add(self._kw_wrap, stretch="always")
         self._kw_canvas = tk.Canvas(self._kw_wrap, bg=C_PAGE,
                                     highlightthickness=0, bd=0)
         kw_sb = tk.Scrollbar(self._kw_wrap, orient="vertical",
@@ -838,115 +837,6 @@ class App:
             # 不再给 group_box 绑 Configure：重排会重建子控件并再次触发 Configure，
             # 形成自激风暴（详见上方 _kw_canvas 绑定处注释）。
             self.kw_chips[tier] = group_box
-
-        # ---- 毛利率试算卡（纯本地计算；v2.12.26 起不再依赖卖家精灵）----
-        self._build_margin_card(self._kw_grid)
-
-    def _build_margin_card(self, parent):
-        """毛利率卡：纯本地手动试算（v2.12.26 起无卖家精灵自动读取区）。"""
-        card = tk.Frame(parent, bg=C_CARD_WHITE, highlightthickness=1,
-                        highlightbackground=C_BORDER, padx=10, pady=6)
-        card.grid(row=4, column=0, sticky="ew", pady=(0, 10))  # 四档关键词下方
-
-        head_row = tk.Frame(card, bg=C_CARD_WHITE)
-        head_row.pack(fill="x")
-        Pill(head_row, "毛利率", "#0e7c66", "#ffffff", _FONTS.f["sub"],
-             padx=12, pady=2).widget.pack(side="left", padx=(0, 8))
-        tk.Label(head_row, text="· 手动试算：填标价和成本后自动算",
-                 bg=C_CARD_WHITE, fg=C_SUB, font=_FONTS.f["sub"]).pack(side="left")
-
-        preset = app_config.get_margin_preset()
-
-        def preset_val(key, default=""):
-            v = str(preset.get(key, "") or "")
-            return v if v else default
-
-        self._margin_vars = {}
-        body = tk.Frame(card, bg=C_CARD_WHITE)
-        body.pack(fill="x", pady=(5, 0))
-        fields = [("标价$", "price"), ("采购¥", "purchase"), ("头程¥", "freight"),
-                  ("FBA$", "fba"), ("佣金%", "commission"), ("汇率", "fx")]
-        defaults = {"commission": "15", "fx": "7.2"}
-        for i, (label, key) in enumerate(fields):
-            cell = tk.Frame(body, bg=C_CARD_WHITE)
-            cell.grid(row=i // 3, column=i % 3, sticky="w",
-                      padx=(0, 14), pady=2)
-            tk.Label(cell, text=label, bg=C_CARD_WHITE, fg=C_TEXT,
-                     font=_FONTS.f["sub"]).pack(side="left")
-            var = tk.StringVar(value=preset_val(key, defaults.get(key, "")))
-            tk.Entry(cell, textvariable=var, width=8, font=_FONTS.f["sub"],
-                     bg="#ffffff", fg=C_TEXT, relief="solid", bd=1,
-                     highlightthickness=1, highlightcolor=C_BRAND,
-                     highlightbackground=C_BORDER,
-                     ).pack(side="left", padx=(4, 0), ipady=2)
-            self._margin_vars[key] = var
-            var.trace_add("write", lambda *a, k=key: self._on_margin_input(k))
-
-        self._margin_result_lbl = tk.Label(
-            card, text="", bg=C_CARD_WHITE, fg=C_SUB, font=_FONTS.f["ui"],
-            anchor="w", justify="left", wraplength=900)
-        self._margin_result_lbl.pack(fill="x", pady=(4, 0))
-        self._auto_wrap(self._margin_result_lbl, pad=24)
-        self._margin_prev_auto_price = None
-        self._margin_after = None
-        self._recompute_margin()
-
-    def _on_margin_input(self, key):
-        """任一成本输入变化：防抖后重算 + 记住输入。"""
-        if getattr(self, "_margin_after", None):
-            try:
-                self.root.after_cancel(self._margin_after)
-            except Exception:
-                pass
-        self._margin_after = self.root.after(300, self._recompute_margin)
-
-    def _recompute_margin(self):
-        """按当前输入实时计算毛利率并写回结果行（同时持久化预设）。"""
-        if not hasattr(self, "_margin_vars"):
-            return
-        g = lambda k: self._margin_vars[k].get().strip()
-        try:
-            app_config.set_margin_preset({k: g(k) for k in self._margin_vars})
-        except Exception:
-            pass
-        lbl = self._margin_result_lbl
-        if not g("price") or not g("purchase"):
-            lbl.configure(
-                text="填采购价即自动计算；标价在抓取商品页后自动带入"
-                     "（佣金/FBA费不填按 0 算，佣金默认 15%）",
-                fg=C_SUB)
-            return
-        res = calc_margin(g("price") or None, g("purchase") or None,
-                          g("freight") or 0, g("fba") or 0,
-                          g("commission") or 15, g("fx") or 7.2)
-        if res is None:
-            lbl.configure(text="输入有误：标价/汇率需为正数，其余可为 0",
-                          fg="#c0392b")
-            return
-        color = C_SUCCESS if res["margin_pct"] >= 0 else "#c0392b"
-        # v2.12.16：结果行不再显示 ¥ 换算，也不堆货币符号，只给数字
-        lbl.configure(
-            text=(f"毛利率 {res['margin_pct']:.1f}%   ·   每件毛利 "
-                  f"{res['profit']:.2f}   ·   "
-                  f"佣金 {res['commission']:.2f} + FBA + 折算成本 "
-                  f"{res['cost_usd']:.2f}"),
-            fg=color)
-
-    def _auto_fill_margin_price(self, price_text):
-        """抓取到的页面标价自动带入试算卡（不覆盖用户手改的值）。"""
-        if not hasattr(self, "_margin_vars"):
-            return
-        v = parse_price_usd(price_text)
-        if v is None:
-            return
-        var = self._margin_vars["price"]
-        cur = var.get().strip()
-        prev = self._margin_prev_auto_price
-        # 空着，或仍是上一次自动带入的值 → 更新；用户手改过则不动
-        if cur == "" or (prev is not None and cur == prev):
-            new = f"{v:g}"
-            var.set(new)
-            self._margin_prev_auto_price = new
 
     def _build_und_column(self, parent):
         """产品理解竖列：灰底面板 + 可滚动内容区（图片在顶，字段各自成白色小卡隔开）。
@@ -1677,19 +1567,88 @@ class App:
         except Exception:
             inner_w = 0
         if inner_w < 200:
-            inner_w = C_UND_W - 40
+            inner_w = 1000  # v2.12.28 上下布局后理解列为全宽，兜底取宽值
 
-        # ---- 顶部一行：首图（左，尺寸保持原样）+ 产品介绍（右）----
-        # v2.12.16：按用户要求把产品介绍挪到图片右边，不再堆在理解字段下面。
+        # ---- v2.12.28 分组与渲染顺序（用户指定）：
+        #   ① 最顶上：首排 5 列 = 是什么/尺寸/标价/重量/ASIN
+        #   ② 往后：首图+产品介绍卡（含用在哪里/还能用在/商品链接）
+        #   ③ mid 4列 = 干什么用的/替代品/包含组件/客户评价
+        #   ④ pair 2列 = 变体规格/选品建议
+        #   ⑤ 独占整行 = 客户差评 / 差评改善建议
+        top_items: list[tuple[str, str, str]] = []
+        mid_items: list[tuple[str, str, str]] = []
+        pair_items: list[tuple[str, str, str]] = []
+
+        def add_short(label, text, fg, dest="mid"):
+            text = (text or "").strip()
+            if text:
+                {"top": top_items, "mid": mid_items,
+                 "pair": pair_items}[dest].append((label, text, fg))
+
+        def field_row(label, text, fg):
+            """长字段：独占整行。"""
+            text = (text or "").strip()
+            if not text:
+                return
+            row = self._und_mini_card(body)
+            Pill(row, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                 padx=8, pady=2).widget.pack(side="top", anchor="w")
+            self._plain_text(row, text, wrap_px=inner_w - 24,
+                             pady=(6, 0), side="top")
+
+        # 短字段网格：grid + uniform 严格等宽，wrap 固定不反馈（否则两列参差）。
+        # parent/avail：放进指定容器（首排与首图并排时用），缺省独占整行。
+        def render_short_grid(items, ncols, tag, parent=None, avail=None):
+            if not items:
+                return
+            grid_box = tk.Frame(parent or body, bg=C_PAGE)
+            grid_box.pack(fill="x")
+            for c in range(ncols):
+                grid_box.columnconfigure(c, weight=1, uniform=tag)
+            gap = 8
+            base_w = inner_w if avail is None else avail
+            col_w = max(90, (base_w - gap * (ncols - 1)) // ncols)
+            for idx, (label, text, fg) in enumerate(items):
+                r, c = divmod(idx, ncols)
+                cell = tk.Frame(grid_box, bg=C_CARD, highlightthickness=1,
+                                highlightbackground=C_BORDER, padx=9, pady=8)
+                cell.grid(row=r, column=c, sticky="nsew", padx=(0, gap), pady=(0, gap))
+                cell.bind("<MouseWheel>", self._und_wheel, add="+")
+                Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                     padx=8, pady=2).widget.pack(side="top", anchor="w")
+                self._plain_text(cell, text, wrap_px=col_w - 26,
+                                 pady=(6, 0), side="top", fixed_wrap=True)
+
+        # ① 收集并渲染首排 6 列（是什么/尺寸/标价/重量/ASIN/干什么用的）
+        add_short("是什么", fields["what"], C_UND_ACC, dest="top")
+        # 尺寸：只显示详情页尺寸，且只换算成厘米
+        dim_text = self._dimensions_only_cm(dimensions) if dimensions else ""
+        if not dim_text:
+            dim_text = self._dimensions_only_cm(fields["size"])
+        if dim_text:
+            add_short("尺寸大小", dim_text, "#a95518", dest="top")
+        # 页面标价：只要数字
+        if price:
+            price_num = self._only_number(price)
+            if price_num:
+                add_short("页面标价", price_num, "#a95518", dest="top")
+        # 产品重量进首排
+        if extras.get("weight"):
+            add_short("产品重量", str(extras["weight"]).strip(), "#a95518", dest="top")
+        asin_val = str(extras.get("asin", "") or "").strip()
+        if asin_val:
+            add_short("ASIN", asin_val, "#6b4fa0", dest="top")
+
+        # ① 第一排 = 首图（左）+ 首排 5 列（右上）+ 产品介绍（右下，填补空白）
         self._und_image_ref = None  # 防 GC
         self._und_image_url = (image_url or "").strip()
-        top_card = self._und_mini_card(body)
-        top_row = tk.Frame(top_card, bg=C_CARD)
-        top_row.pack(fill="x")
-
-        # v2.12.19：必须显式给 height，否则 pack_propagate(False) 下 Frame
-        # 高度只有默认 1px，图片被裁成一条细线（用户截图反馈"图片没显示"）。
-        img_holder = tk.Frame(top_row, bg=C_CARD, width=180, height=180)
+        row1 = tk.Frame(body, bg=C_PAGE)
+        row1.pack(fill="x")
+        img_card = tk.Frame(row1, bg=C_CARD, highlightthickness=1,
+                            highlightbackground=C_BORDER, padx=10, pady=8)
+        img_card.pack(side="left", padx=(0, 8), pady=(0, 8), anchor="n")
+        img_card.bind("<MouseWheel>", self._und_wheel, add="+")
+        img_holder = tk.Frame(img_card, bg=C_CARD, width=180, height=180)
         img_holder.pack(side="left", anchor="n")
         img_holder.pack_propagate(False)
         self._und_click_after = None  # 单击延迟复制定时器（双击时取消）
@@ -1711,113 +1670,65 @@ class App:
             tk.Label(img_holder, text="无首图", bg=C_CARD, fg=C_SUB,
                      font=_FONTS.f["sub"], width=18, height=10).pack(anchor="w")
 
-        intro_holder = tk.Frame(top_row, bg=C_CARD)
-        intro_holder.pack(side="left", fill="both", expand=True, padx=(10, 0))
-        Pill(intro_holder, "产品介绍", "#6b4fa0", "#ffffff", _FONTS.f["sub"],
-             padx=8, pady=2).widget.pack(side="top", anchor="w")
+        # 右侧列：上 = 首排 6 列，下 = 产品介绍（填满图右侧空间）
+        right_col = tk.Frame(row1, bg=C_PAGE)
+        right_col.pack(side="left", fill="both", expand=True)
+        render_short_grid(top_items, 5, "topcol", parent=right_col,
+                          avail=inner_w - 180 - 24)
+
+        # ② 产品介绍横排格子（产品介绍/用在哪里/还能用在，用户 v2.12.28 指定）
+        intro_text = ""
         intro_zh = str(und.get("intro_zh", "") or "").strip()
         if intro_zh:
-            lines = [ln.strip().lstrip("· ").strip() for ln in intro_zh.split("\n") if ln.strip()]
-        else:
-            lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
-        if lines:
-            self._plain_text(intro_holder, "；".join(lines),
-                             wrap_px=inner_w - 210, pady=(6, 0), side="top")
-        else:
-            tk.Label(intro_holder, text="（该页面未抓到产品介绍）", bg=C_CARD,
-                     fg=C_PLACE, font=_FONTS.f["sub"],
-                     anchor="w", justify="left").pack(side="top", anchor="w", pady=(6, 0))
+            _lines = [ln.strip().lstrip("· ").strip() for ln in intro_zh.split("\n") if ln.strip()]
+            intro_text = "；".join(_lines)
+        elif pinfo:
+            _lines = [ln.strip().lstrip("· ").strip() for ln in pinfo.split("\n") if ln.strip()]
+            intro_text = "；".join(_lines)
+        intro_items: list[tuple[str, str, str]] = []
+        if intro_text:
+            intro_items.append(("产品介绍", intro_text, C_UND_ACC))
+        if fields["where"].strip():
+            intro_items.append(("用在哪里", fields["where"].strip(), C_UND_ACC))
+        if fields["more"].strip():
+            intro_items.append(("还能用在", fields["more"].strip(), C_UND_ACC))
+        render_short_grid(intro_items, 3, "introcol", parent=right_col,
+                          avail=inner_w - 180 - 24)
 
-        # v2.12.20：用户要求"用在哪里 / 还能用在"也放上顶部卡（跟首图+介绍同排）
-        for _lbl, _key in (("用在哪里", "where"), ("还能用在", "more")):
-            _txt = fields[_key].strip()
-            if not _txt:
-                continue
-            Pill(intro_holder, _lbl, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                 padx=8, pady=2).widget.pack(side="top", anchor="w", pady=(6, 0))
-            self._plain_text(intro_holder, _txt,
-                             wrap_px=inner_w - 210, pady=(4, 0), side="top")
+        # ④ 商品链接格子（与其他字段格子同样式，点击复制整条链接）
+        url_val = str(extras.get("url", "") or "").strip()
+        if url_val:
+            link_card = self._und_mini_card(body)
+            Pill(link_card, "商品链接", C_UND_ACC, "#ffffff", _FONTS.f["sub"],
+                 padx=8, pady=2).widget.pack(side="left", padx=(0, 8))
+            link_lbl = tk.Label(link_card, text=url_val, bg=C_CARD, fg=C_BRAND,
+                                font=_FONTS.f["sub"], cursor="hand2")
+            link_lbl.pack(side="left", fill="x", expand=True)
+            link_lbl.bind("<MouseWheel>", self._und_wheel, add="+")
+            link_lbl.bind(
+                "<Button-1>",
+                lambda e, u=url_val: self._copy_to_clipboard(u, note="✓ 已复制商品链接"))
 
-        # ---- v2.12.25：核心四字段(是什么/尺寸/价格/ASIN)一排4列，其余短字段2列 ----
-        top_items: list[tuple[str, str, str]] = []     # 首排 4 列核心字段
-        short_items: list[tuple[str, str, str]] = []   # 其余短字段 2 列
-
-        def add_short(label, text, fg, top=False):
-            text = (text or "").strip()
-            if text:
-                (top_items if top else short_items).append((label, text, fg))
-
-        def field_row(label, text, fg):
-            """长字段：独占整行。"""
-            text = (text or "").strip()
-            if not text:
-                return
-            row = self._und_mini_card(body)
-            Pill(row, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                 padx=8, pady=2).widget.pack(side="top", anchor="w")
-            self._plain_text(row, text, wrap_px=inner_w - 24,
-                             pady=(6, 0), side="top")
-
-        add_short("是什么", fields["what"], C_UND_ACC, top=True)
-        add_short("干什么用", fields["use"], C_UND_ACC)
-        # 尺寸：只显示详情页尺寸，且只换算成厘米
-        dim_text = self._dimensions_only_cm(dimensions) if dimensions else ""
-        if not dim_text:
-            dim_text = self._dimensions_only_cm(fields["size"])
-        if dim_text:
-            add_short("尺寸大小", dim_text, "#a95518", top=True)
-        # 页面标价：只要数字
-        if price:
-            price_num = self._only_number(price)
-            if price_num:
-                add_short("页面标价", price_num, "#a95518", top=True)
-        # where / more 已移到顶部卡，这里不再重复
-        add_short("选品建议", fields["advice"], C_SUCCESS)
-        add_short("替代品", fields["alt"], C_UND_ACC)
-
-        # v2.12.22 新增字段：产品重量进首排（用户要求与是什么/尺寸/价格/ASIN同排）
-        if extras.get("weight"):
-            add_short("产品重量", str(extras["weight"]).strip(), "#a95518", top=True)
-        asin_val = str(extras.get("asin", "") or "").strip()
-        if asin_val:
-            add_short("ASIN", asin_val, "#6b4fa0", top=True)
-        if extras.get("components"):
-            add_short("包含组件", str(extras["components"]).strip(), C_UND_ACC)
+        # ③ pair 行（变体规格 + 选品建议）：变体在前
         var = extras.get("variants") or {}
         if var.get("count"):
             var_txt = f"共 {var['count']} 种规格（{var.get('dim', '变体')}）：" + ", ".join(
                 str(v) for v in var.get("values", []))
-            add_short("变体规格", var_txt, C_UND_ACC)
+            add_short("变体规格", var_txt, C_UND_ACC, dest="pair")
+        add_short("选品建议", fields["advice"], C_SUCCESS, dest="pair")
+
+        # ④ mid 行（干什么用的 + 替代品 + 包含组件 + 客户评价；干什么用的排在下面这排）
+        add_short("干什么用", fields["use"], C_UND_ACC, dest="mid")
+        add_short("替代品", fields["alt"], C_UND_ACC, dest="mid")
+        if extras.get("components"):
+            add_short("包含组件", str(extras["components"]).strip(), C_UND_ACC, dest="mid")
         rt = extras.get("ratings") or {}
         if rt.get("avg") or rt.get("count"):
             rate_txt = f"平均 {rt.get('avg', '—')} 星 · {rt.get('count', '0')} 条评价"
-            add_short("客户评价", rate_txt, "#a95518")
+            add_short("客户评价", rate_txt, "#a95518", dest="mid")
 
-        # 短字段网格：grid + uniform 严格等宽，wrap 固定不反馈（否则两列参差）。
-        def render_short_grid(items, ncols, tag):
-            if not items:
-                return
-            grid_box = tk.Frame(body, bg=C_PAGE)
-            grid_box.pack(fill="x")
-            for c in range(ncols):
-                grid_box.columnconfigure(c, weight=1, uniform=tag)
-            gap = 8
-            col_w = max(90, (inner_w - gap * (ncols - 1)) // ncols)
-            for idx, (label, text, fg) in enumerate(items):
-                r, c = divmod(idx, ncols)
-                cell = tk.Frame(grid_box, bg=C_CARD, highlightthickness=1,
-                                highlightbackground=C_BORDER, padx=9, pady=8)
-                cell.grid(row=r, column=c, sticky="nsew", padx=(0, gap), pady=(0, gap))
-                cell.bind("<MouseWheel>", self._und_wheel, add="+")
-                Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["sub"],
-                     padx=8, pady=2).widget.pack(side="top", anchor="w")
-                self._plain_text(cell, text, wrap_px=col_w - 26,
-                                 pady=(6, 0), side="top", fixed_wrap=True)
-
-        # 首排：是什么/尺寸/价格/ASIN/产品重量 五个核心字段一排 5 列
-        render_short_grid(top_items, 5, "topcol")
-        # 其余短字段两列
-        render_short_grid(short_items, 2, "shortcol")
+        render_short_grid(mid_items, 4, "midcol")
+        render_short_grid(pair_items, 2, "paircol")
 
         # 长字段：客户差评、差评改善建议独占整行
         rev = extras.get("reviews") or {}
@@ -1826,8 +1737,10 @@ class App:
             neg_lines = []
             for item in neg[:5]:
                 star = str(item.get("stars", "?"))
-                body = re.sub(r"\s+", " ", str(item.get("body", "")))[:180]
-                neg_lines.append(f"[{star}星] {body}")
+                # 注意：不能用 body 做临时变量名——会覆盖外层 body（理解列容器 Frame），
+                # 之后 field_row 闭包里 _und_mini_card(body) 会拿到 str 而崩溃
+                rev_body = re.sub(r"\s+", " ", str(item.get("body", "")))[:180]
+                neg_lines.append(f"[{star}星] {rev_body}")
             field_row("客户差评", "\n".join(neg_lines), "#c0392b")
         review_advice = str(und.get("review_advice", "") or "").strip()
         if review_advice:
@@ -2532,11 +2445,6 @@ class App:
             self._render_keywords(kws, engine, kw_zh)
             payload = src_payload if isinstance(src_payload, tuple) else (str(src_payload), "", "")
             title, pinfo, img_url, dims, price = (tuple(payload) + ("", "", "", "", ""))[:5]
-            # 页面标价 → 毛利率试算卡自动带入（用户手改过就不覆盖）
-            try:
-                self._auto_fill_margin_price(str(price or ""))
-            except Exception:
-                pass
             self._render_understanding(und, product_info=pinfo,
                                        image_url=str(img_url or ""),
                                        dimensions=str(dims or ""), price=str(price or ""),
