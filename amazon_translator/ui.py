@@ -446,8 +446,7 @@ class App:
         self._update_available = None  # 新版本号（有值时状态栏可点击下载安装包）
         self._update_downloading = False  # 下载中标志：防重复点击
         self._update_dl_path = None      # 下载完成后的文件路径
-        self._ss_logging_in = False      # 自动登录进行中，防重复触发
-        self._ss_auto_login_tried = False  # 本轮会话是否已尝试过自动登录（失败不反复弹）
+        self._ss_logging_in = False      # 登录进行中，防重复触发
 
         self._build_window()
         self._build()
@@ -1502,8 +1501,8 @@ class App:
             return
         app_config.set_ss_credentials(email, pwd)
         self._settings_hint.configure(
-            text="账号已保存到本机，正在自动登录…", fg=C_SUCCESS)
-        self._ss_auto_login_tried = False  # 允许这次自动登录
+            text="账号已保存到本机，正在登录…", fg=C_SUCCESS)
+        # 用户主动点保存才登录（非后台自动）；不再需要 _ss_auto_login_tried 标志
         self.root.after(200, self._open_ss_login)
 
     def _save_amazon_proxy(self):
@@ -2360,23 +2359,20 @@ class App:
                 pass
 
     def _on_ss_auth_failed(self):
-        """卖家精灵登录失效：顶部常驻醒目告警；有保存账号则自动登录一次。"""
-        # 数据显示成功时会被 _clear_ss_alert 清掉；这里只管失效态
+        """卖家精灵登录失效：顶部常驻醒目告警，点它重新登录。
+
+        v2.12.23：删除「有账号就自动登录一次」的触发——自动登录在主线程跑
+        WKWebView runloop 泵，用户下线时必然失败走满超时，界面冻结（死机）。
+        改为纯手动：只显示告警条，用户点一下才登录（告警条已绑定 _open_ss_login）。
+        """
         lbl = getattr(self, "_ss_alert_lbl", None)
         if lbl is not None:
             try:
-                cred = app_config.get_ss_credentials()
-                has = bool(cred.get("email") and cred.get("password"))
-                txt = ("⚠ 卖家精灵登录已失效 —— 正在用已存账号自动登录…" if has
-                       else "⚠ 卖家精灵登录已失效 —— 点这里登录（可在设置里存账号密码自动登录）")
-                lbl.configure(text=txt)
+                lbl.configure(text="⚠ 卖家精灵登录已失效 —— 点这里重新登录")
                 lbl.pack(side="right", padx=(0, 12))
             except Exception:
                 pass
-        # 有账号：本会话只自动尝试一次，避免反复弹窗
-        if app_config.has_ss_credentials() and not self._ss_auto_login_tried:
-            self._ss_auto_login_tried = True
-            self.root.after(300, self._open_ss_login)
+        # 不再自动登录：登录完全由用户点击告警条触发，避免后台偷偷跑内核卡死界面
 
     def _open_ss_login(self):
         """登录卖家精灵：有保存账号则自动填表提交；否则弹可见窗口让用户手输。
