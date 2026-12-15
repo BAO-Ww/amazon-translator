@@ -15,6 +15,8 @@ from amazon_translator.llm import LLMClient, LLMError
 from amazon_translator.updater import is_newer
 from amazon_translator.amazon_scraper import (
     extract_asin, _extract_price, _extract_dimensions,
+    _extract_weight, _extract_components, _extract_variants,
+    _extract_ratings, _parse_reviews_html,
 )
 from amazon_translator.keywords import extract_keywords_tiered
 
@@ -497,3 +499,59 @@ def test_dimensions_accept_product_dimensions():
     html = '<table><tr><th>Product Dimensions</th><td>8 x 6 x 1.5 inches</td></tr></table>'
     soup = BeautifulSoup(html, "lxml")
     assert _extract_dimensions(soup, html) == "8 x 6 x 1.5 inches"
+
+
+# ---------------- v2.12.22：重量 / 组件 / 变体 / 评分 / 差评 ----------------
+
+def test_extract_weight():
+    from bs4 import BeautifulSoup
+    html = '<table><tr><th>Item Weight</th><td>12.3 ounces</td></tr></table>'
+    assert _extract_weight(BeautifulSoup(html, "lxml")) == "12.3 ounces"
+
+
+def test_extract_components():
+    from bs4 import BeautifulSoup
+    html = ('<table><tr><th>Included Components</th>'
+            '<td>10 x Alligator Clips</td></tr></table>')
+    assert _extract_components(BeautifulSoup(html, "lxml")) == "10 x Alligator Clips"
+
+
+def test_extract_variants_from_twister():
+    from bs4 import BeautifulSoup
+    twister = ('{"key":"x","sortedDimValuesForAllDims":{"item_package_quantity":['
+               '{"dimensionValueDisplayText":"1"},{"dimensionValueDisplayText":"4"},'
+               '{"dimensionValueDisplayText":"8"}]},'
+               '"variationDisplayLabels":{"item_package_quantity":"商品包装数量"}}')
+    html = '<script type="a-state" data-a-state=\'{"key":"x"}\'>' + twister + '</script>'
+    v = _extract_variants(BeautifulSoup(html, "lxml"), html)
+    assert v["count"] == 3
+    assert v["values"] == ["1", "4", "8"]
+    assert v["dim"] == "商品包装数量"
+
+
+def test_extract_ratings():
+    from bs4 import BeautifulSoup
+    html = ('<div id="acrPopover"><span data-hook="average-star-rating">'
+            '<span class="a-icon-alt">4.5 out of 5 stars</span></span></div>'
+            '<span id="acrCustomerReviewText">1,234 ratings</span>')
+    r = _extract_ratings(BeautifulSoup(html, "lxml"))
+    assert r["avg"] == "4.5"
+    assert r["count"] == "1234"
+
+
+def test_parse_reviews_html_separates_negative():
+    html = "<div>" * 2
+    for stars, body in (("5.0", "Great product"), ("2.0", "Broke after one use")):
+        html += (
+            '<div data-hook="review">'
+            '<span data-hook="review-star-rating"><span class="a-icon-alt">'
+            + stars + ' out of 5 stars</span></span>'
+            '<a data-hook="review-title">title</a>'
+            '<span data-hook="review-body"><span>' + body + '</span></span>'
+            '<span data-hook="review-date">January 1, 2026</span>'
+            '</div>')
+    html += "</div>" * 2 + "padding" * 500
+    r = _parse_reviews_html(html)
+    assert len(r["reviews"]) == 2
+    assert len(r["negative"]) == 1 and r["negative"][0]["stars"] == "2.0"
+    assert len(r["positive"]) == 1 and "Great" in r["positive"][0]["body"]

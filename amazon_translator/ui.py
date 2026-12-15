@@ -654,9 +654,13 @@ class App:
 
         self.input_text = self._make_text_box(
             left_box, label="原文", text_lines=6, side="top",
-            placeholder="粘贴英文标题，或直接粘贴亚马逊链接 / ASIN 自动取标题",
+            placeholder="双击粘贴标题/亚马逊链接 · 单击复制",
         )
-        self.input_text.bind("<Button-1>", self._on_input_click_paste, add="+")
+        # v2.12.22：原文框改为「单击复制 / 双击粘贴」（原单击直接粘贴）。
+        # 单击延迟 260ms 执行复制，给双击留取消窗口；双击时取消复制定时器再粘贴。
+        self._input_click_after = None
+        self.input_text.bind("<Button-1>", self._on_input_click, add="+")
+        self.input_text.bind("<Double-Button-1>", self._on_input_double, add="+")
 
         self.output_text = self._make_text_box(
             right_box, label="译文", text_lines=5, readonly=True, side="top",
@@ -1631,10 +1635,38 @@ class App:
             txt.insert("1.0", txt._placeholder)
             txt.configure(fg=C_PLACE)
 
-    def _on_input_click_paste(self, _e=None):
-        """点击原文框：剪贴板内容直接覆盖并立即翻译提取。
+    def _on_input_click(self, _e=None):
+        """v2.12.22：单击原文框 → 延迟 260ms 复制框内文字（给双击留取消窗口）。"""
+        if getattr(self, "_input_click_after", None):
+            try:
+                self.root.after_cancel(self._input_click_after)
+            except Exception:
+                pass
+        self._input_click_after = self.root.after(260, self._copy_input_text)
+
+    def _on_input_double(self, _e=None):
+        """v2.12.22：双击原文框 → 取消单击复制，粘贴剪贴板内容并翻译提取。"""
+        if getattr(self, "_input_click_after", None):
+            try:
+                self.root.after_cancel(self._input_click_after)
+            except Exception:
+                pass
+            self._input_click_after = None
+        self._paste_to_input()
+
+    def _copy_input_text(self):
+        """单击原文框真正执行的动作：把框里现有文字复制到剪贴板。"""
+        self._input_click_after = None
+        text = self.input_text.get("1.0", "end").strip()
+        if not text or getattr(self.input_text, "_placeholder_on", False):
+            return
+        self._copy_to_clipboard(text, note="✓ 已复制原文")
+        self._flash_status("已复制原文")
+
+    def _paste_to_input(self):
+        """双击原文框真正执行的动作：剪贴板内容覆盖并立即翻译提取。
         智能判断：剪贴板内容和框里已有内容相同（刚粘贴过）时不覆盖——
-        这时候点框通常是想编辑/选中/移动光标，不该被反复打扰。"""
+        这时候双击通常是想选中/编辑，不该被反复打扰。"""
         try:
             content = self.root.clipboard_get()
         except Exception:
@@ -1763,9 +1795,13 @@ class App:
     # -------------------- 产品理解卡（竖列：图片在顶，胶囊顺下来） --------------------
     def _render_understanding(self, und: dict, product_info: str = "",
                               image_url: str = "", dimensions: str = "",
-                              price: str = ""):
-        """产品理解竖列：首图在顶 + 理解胶囊逐行顺下来（全量显示，不截断）。"""
+                              price: str = "", extras: dict | None = None):
+        """产品理解竖列：首图在顶 + 理解胶囊逐行顺下来（全量显示，不截断）。
+
+        v2.12.22：extras 带来 ASIN/重量/组件/变体数/评分/差评，逐项展示。
+        """
         und = und or {}
+        extras = extras or {}
         fields = {
             "what": str(und.get("what", "") or "").strip(),
             "use": str(und.get("use", "") or "").strip(),
@@ -1776,8 +1812,10 @@ class App:
             "alt": str(und.get("alt", "") or "").strip(),
         }
         pinfo = (product_info or "").strip()
+        has_extras = any(extras.get(k) for k in (
+            "asin", "weight", "components", "variants", "ratings", "reviews"))
         if (not any(fields.values()) and not pinfo and not image_url
-                and not price and not dimensions):
+                and not price and not dimensions and not has_extras):
             self._show_und_placeholder()
             return
         for w in self._und_inner.winfo_children():
@@ -1882,6 +1920,39 @@ class App:
         # where / more 已移到顶部卡（跟首图+产品介绍同排），这里不再重复
         field_row("选品建议", fields["advice"], C_SUCCESS)
         field_row("替代品", fields["alt"], C_UND_ACC)
+
+        # ---- v2.12.22：ASIN / 重量 / 组件 / 变体 / 客户评价 / 差评改善 ----
+        # 重量：ounces/g 原样展示（详情页标注）
+        if extras.get("weight"):
+            field_row("产品重量", str(extras["weight"]).strip(), "#a95518")
+        asin_val = str(extras.get("asin", "") or "").strip()
+        if asin_val:
+            field_row("ASIN", asin_val, "#6b4fa0")
+        if extras.get("components"):
+            field_row("包含组件", str(extras["components"]).strip(), C_UND_ACC)
+        var = extras.get("variants") or {}
+        if var.get("count"):
+            var_txt = f"共 {var['count']} 种规格（{var.get('dim', '变体')}）：" + ", ".join(
+                str(v) for v in var.get("values", []))
+            field_row("变体规格", var_txt, C_UND_ACC)
+        rt = extras.get("ratings") or {}
+        if rt.get("avg") or rt.get("count"):
+            rate_txt = f"平均 {rt.get('avg', '—')} 星 · {rt.get('count', '0')} 条评价"
+            field_row("客户评价", rate_txt, "#a95518")
+        # 差评原文（1-3 星）：让用户看到具体客户反馈
+        rev = extras.get("reviews") or {}
+        neg = rev.get("negative") or []
+        if neg:
+            neg_lines = []
+            for item in neg[:5]:
+                star = str(item.get("stars", "?"))
+                body = re.sub(r"\s+", " ", str(item.get("body", "")))[:180]
+                neg_lines.append(f"[{star}星] {body}")
+            field_row("客户差评", "\n".join(neg_lines), "#c0392b")
+        # 差评改善建议：LLM 基于抓到的 1-3 星差评给出（prompt 新增 review_advice）
+        review_advice = str(und.get("review_advice", "") or "").strip()
+        if review_advice:
+            field_row("差评改善建议", review_advice, C_SUCCESS)
 
         # 回到顶部（新一轮结果从图片开始看）
         try:
@@ -2325,11 +2396,20 @@ class App:
         # v2.12.16：新登录实现返回 True=内置内核已自动提交；False=已开系统浏览器，
         # 需要弹确认框让用户登录完点"我已登录"。不再创建原生 NSWindow（崩溃根因）。
         try:
+            # v2.12.22：登录内核在主线程跑 runloop 泵时驱动 Tk 刷新，
+            # 否则 Cocoa 泵独占主线程 → 界面冻结（"下线就死机"）。
+            def _ui_pump():
+                try:
+                    self.root.update_idletasks()
+                except Exception:
+                    pass
+
             submitted = open_login_window(
                 LOGIN_URL, "登录卖家精灵",
                 login_url_marker=LOGIN_URL_MARKER,
                 on_success=on_success,
-                credentials=cred if auto else None)
+                credentials=cred if auto else None,
+                ui_pump=_ui_pump)
         except Exception:
             submitted = False
         if not submitted:
@@ -2677,9 +2757,10 @@ class App:
                     if isinstance(payload, tuple):
                         title, pinfo, img_url, dims, price = (tuple(payload) + ("", "", "", "", ""))[:5]
                         asin = str(payload[5]) if len(payload) > 5 else ""
+                        extras = payload[6] if len(payload) > 6 and isinstance(payload[6], dict) else {}
                     else:
                         title, pinfo, img_url, dims, price = payload, "", "", "", ""
-                        asin = ""
+                        asin, extras = "", {}
                     # 纯标题没有首图：按标题搜一次 Amazon 取主图（铁律：单请求，被拦即放弃）
                     if not img_url and title:
                         try:
@@ -2729,14 +2810,23 @@ class App:
                             ss_margin = {"error": f"{type(e).__name__}"}
                     self._job_q.put(("done_translate", (
                         seq, result, kws, kw_zh, und,
-                        (title, pinfo, img_url, dims, price), engine, ss_data, ss_margin)))
+                        (title, pinfo, img_url, dims, price), engine, ss_data, ss_margin,
+                        extras)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
                     # 链接 → 抓标题 + 产品介绍 + 首图 URL + 尺寸 + 标价
+                    # v2.12.22：额外抓 ASIN/重量/组件/变体/评分/评论差评（extras_out）
                     asin = extract_asin(str(payload or "")) or ""
-                    title, pinfo, img_url, dims, price = fetch_product(payload)
+                    extras: dict = {}
+                    try:
+                        title, pinfo, img_url, dims, price = fetch_product(
+                            payload, extras_out=extras, with_reviews=True)
+                    except TypeError:
+                        # 兼容旧签名（防御性）：无 extras 参数时退回 5 元组
+                        title, pinfo, img_url, dims, price = fetch_product(payload)
+                    extras.setdefault("asin", asin)
                     self._job_q.put(("done_fetch", (seq, title, pinfo, img_url,
-                                                    dims, price, asin)))
+                                                    dims, price, asin, extras)))
                     # fetch 成功故意不 put idle：由 done_fetch 处理器启动 translate，translate 完成才统一 idle
             except Exception as e:
                 self.log.warning("job[%s#%d] 异常: %s: %s", kind, seq, type(e).__name__, e)
@@ -2860,6 +2950,7 @@ class App:
             result, kws, kw_zh, und, src_payload, engine = data[:6]
             ss_data = data[6] if len(data) > 6 else None
             ss_margin = data[7] if len(data) > 7 else None
+            extras = data[8] if len(data) > 8 and isinstance(data[8], dict) else {}
             self._set_output(result)
             # 顺序重要：_render_keywords 内部会 _clear_keywords（隐藏旧理解卡），
             # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
@@ -2876,7 +2967,8 @@ class App:
             self._render_ss_margin(ss_margin)
             self._render_understanding(und, product_info=pinfo,
                                        image_url=str(img_url or ""),
-                                       dimensions=str(dims or ""), price=str(price or ""))
+                                       dimensions=str(dims or ""), price=str(price or ""),
+                                       extras=extras)
             self._flash_status(f"完成 · {engine}")
         elif kind == "done_ss":
             # 登录成功后的数据词重查结果（无 seq：不参与任务陈旧竞争）
@@ -2891,6 +2983,7 @@ class App:
             dims = str(data[3]) if len(data) > 3 else ""
             price = str(data[4]) if len(data) > 4 else ""
             asin = str(data[5]) if len(data) > 5 else ""
+            extras = data[6] if len(data) > 6 and isinstance(data[6], dict) else {}
             self.input_text.delete("1.0", "end")
             self.input_text._placeholder_on = False
             self.input_text.insert("1.0", title)
@@ -2898,7 +2991,7 @@ class App:
             self._auto_last = title
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
-            self._submit_job("translate", (title, pinfo, img_url, dims, price, asin))
+            self._submit_job("translate", (title, pinfo, img_url, dims, price, asin, extras))
         elif kind == "update_found":
             self._show_update_banner(data)
         elif kind == "update_none":

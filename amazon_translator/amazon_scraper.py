@@ -288,7 +288,8 @@ _INFO_NOISE_RE = re.compile(
     r"report an issue|translated by)",
     re.I,
 )
-_INFO_MAX_CHARS = 1200  # 喂给大模型的介绍上限（免费模型上下文有限，取最前面的要点）
+# 喂给大模型的介绍上限（v2.12.22：要带差评/重量/组件/变体，1200 会把末尾差评截断，提到 2600）
+_INFO_MAX_CHARS = 2600
 
 
 _DIMS_TEXT_RE = re.compile(
@@ -641,15 +642,213 @@ def _extract_price(soup, html: str = "", asin: str = "") -> str:
     return ""
 
 
-def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, str, str, str]:
+# ---------------------------------------------------------------- v2.12.22 ----
+# 用户要求：产品重量、ASIN、客户评价（含组件）、变体数量都要读出来。
+# 重量/组件/变体/评分都在详情页 HTML 里（无需额外请求）；评论正文在独立评论页。
+
+# 重量字段：Item Weight / Product Weight / 商品重量
+_WEIGHT_KEYS_RE = re.compile(r"(item\s+weight|product\s+weight|商品重量|产品重量|重量)", re.I)
+# 组件/包装清单字段
+_COMPONENTS_KEYS_RE = re.compile(
+    r"(included\s+components?|what'?s\s+in\s+the\s+box|components?|"
+    r"included\s+items?|包装清单|包含组件|所含部件)", re.I)
+
+
+def _kv_from_tables(soup, key_re) -> str:
+    """遍历所有详情页表格 / detailBullets 的键值行，命中键正则返回值。"""
+    try:
+        for table in soup.find_all("table"):
+            for tr in table.select("tr"):
+                cells = tr.find_all(["th", "td"])
+                if len(cells) < 2:
+                    continue
+                key = cells[0].get_text(" ", strip=True)
+                val = cells[1].get_text(" ", strip=True)
+                if val and key_re.search(key):
+                    return val
+    except Exception:
+        pass
+    try:
+        for li in soup.select("#detailBullets_feature_div li, .a-list-item"):
+            txt = li.get_text(" ", strip=True)
+            m = re.match(r"^(.{2,40}?)\s*[:：]\s*(.+)$", txt)
+            if m and key_re.search(m.group(1)) and m.group(2).strip():
+                return m.group(2).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_weight(soup) -> str:
+    """产品重量：如 12.3 ounces / 350 g。只取详情页明确标注。"""
+    return _kv_from_tables(soup, _WEIGHT_KEYS_RE)
+
+
+def _extract_components(soup) -> str:
+    """包含组件/包装清单：如 10 x Alligator Clips。只取详情页明确标注。"""
+    return _kv_from_tables(soup, _COMPONENTS_KEYS_RE)
+
+
+def _extract_variants(soup, html: str = "") -> dict:
+    """从 twister JSON 取变体维度与规格列表。
+
+    返回 {"dim": "商品包装数量/Item Package Quantity", "values": ["1","4","8","16","2"],
+           "count": 5}；无变体返回空 dict。
+    """
+    if not html:
+        return {}
+    result: dict = {}
+    try:
+        for script in soup.find_all("script", type="a-state"):
+            raw = (script.string or script.get_text() or "").strip()
+            if not raw:
+                continue
+            if "&quot;" in raw or "&#34;" in raw:
+                import html as _html
+                raw = _html.unescape(raw)
+            try:
+                data = json.loads(raw)
+            except Exception:
+                continue
+            js = json.dumps(data, ensure_ascii=False)
+            if "sortedDimValuesForAllDims" not in js:
+                continue
+            dims = (data.get("sortedDimValuesForAllDims") or {}) if isinstance(data, dict) else {}
+            labels = (data.get("variationDisplayLabels") or {}) if isinstance(data, dict) else {}
+            if not dims or not isinstance(dims, dict):
+                continue
+            for dim_key, items in dims.items():
+                if not isinstance(items, list):
+                    continue
+                vals = []
+                for it in items:
+                    if isinstance(it, dict):
+                        v = str(it.get("dimensionValueDisplayText") or "").strip()
+                        if v:
+                            vals.append(v)
+                if vals:
+                    result = {
+                        "dim": str(labels.get(dim_key) or dim_key).strip(),
+                        "values": vals,
+                        "count": len(vals),
+                    }
+                    break
+            if result:
+                break
+    except Exception:
+        pass
+    # 兜底：正则扫 dimensionValueDisplayText（a-state 被转义时）
+    if not result:
+        try:
+            vals = re.findall(r'dimensionValueDisplayText\s*:\s*"([^"]+)"', html)
+            vals = [v.strip() for v in vals if v.strip()]
+            if vals:
+                result = {"dim": "变体规格", "values": vals[:20], "count": len(vals[:20])}
+        except Exception:
+            pass
+    return result
+
+
+def _extract_ratings(soup) -> dict:
+    """详情页评分分布：平均星级 + 评论总数 + 各星级百分比。"""
+    out: dict = {"avg": "", "count": "", "histogram": {}}
+    try:
+        el = soup.select_one("#acrPopover [data-hook=average-star-rating] .a-icon-alt, "
+                             "#acrPopover .a-icon-alt")
+        if el:
+            m = re.search(r"([\d.]+)\s*out of 5", el.get_text(" ", strip=True), re.I)
+            if m:
+                out["avg"] = m.group(1)
+        el = soup.select_one("#acrCustomerReviewText")
+        if el:
+            m = re.search(r"([\d,]+)", el.get_text(" ", strip=True))
+            if m:
+                out["count"] = m.group(1).replace(",", "")
+    except Exception:
+        pass
+    return out
+
+
+def _review_star(text: str) -> str:
+    m = re.search(r"([\d.]+)\s*out of 5", str(text or ""), re.I)
+    return m.group(1) if m else ""
+
+
+_REVIEW_HTML_SKIP = re.compile(r"read more|see more|top reviews|filter by|recent", re.I)
+
+
+def _parse_reviews_html(html: str) -> dict:
+    """解析评论页 HTML：每条评论的星级/标题/正文/日期 + 差评(1-3星)列表。"""
+    out: dict = {"reviews": [], "negative": [], "positive": []}
+    if not html or len(html) < 2000:
+        return out
+    try:
+        soup = BeautifulSoup(html, "lxml")
+    except Exception:
+        return out
+    for div in soup.select('[data-hook="review"]'):
+        try:
+            star_el = div.select_one('[data-hook="review-star-rating"] .a-icon-alt, '
+                                     '[data-hook="cmps-review-star-rating"] .a-icon-alt, '
+                                     '.a-icon-alt')
+            stars = _review_star(star_el.get_text(" ", strip=True)) if star_el else ""
+            title_el = div.select_one('[data-hook="review-title"]')
+            title = title_el.get_text(" ", strip=True) if title_el else ""
+            body_el = div.select_one('[data-hook="review-body"]')
+            body = body_el.get_text(" ", strip=True) if body_el else ""
+            date_el = div.select_one('[data-hook="review-date"]')
+            date = date_el.get_text(" ", strip=True) if date_el else ""
+            body = re.sub(r"\s+", " ", body).strip()
+            if not body or _REVIEW_HTML_SKIP.fullmatch(body):
+                continue
+            item = {"stars": stars, "title": title, "body": body[:500], "date": date}
+            try:
+                score = float(stars)
+            except (TypeError, ValueError):
+                score = 0.0
+            if score and score <= 3:
+                out["negative"].append(item)
+            elif score >= 4:
+                out["positive"].append(item)
+            out["reviews"].append(item)
+        except Exception:
+            continue
+    return out
+
+
+def fetch_reviews(asin: str, timeout: float = 30.0) -> dict:
+    """抓评论页正文（登录态内核）。失败静默返回空结构，绝不拖垮主流程。
+
+    Amazon 评论正文不在详情页（只有评分分布），需单独抓 product-reviews 页。
+    用户已登录 Amazon → WKWebView 复用登录 cookie 能抓到；抓不到就只显示评分分布。
+    """
+    if not (asin or "").strip():
+        return {"reviews": [], "negative": [], "positive": []}
+    url = (f"https://www.amazon.com/product-reviews/{asin}/"
+           "?sortBy=recent&reviewerType=all_reviews")
+    try:
+        _ensure_engine_proxy()
+        if webview_available():
+            html = webview_fetch(url, max(30.0, timeout))
+            if html and not is_bot_or_invalid(html):
+                return _parse_reviews_html(html)
+    except Exception:
+        pass
+    return {"reviews": [], "negative": [], "positive": []}
+
+
+def fetch_product(url_or_asin: str, timeout: float = 10.0,
+                  extras_out: dict | None = None,
+                  with_reviews: bool = False) -> tuple[str, str, str, str, str]:
     """抓产品标题 + 介绍 + 首图 URL + 产品尺寸 + 标价。
 
-    返回 (title, info, image_url, dimensions, price)。
-    info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回空串
-    ——标题照样能翻，只是模型少一份参考材料。
+    返回 (title, info, image_url, dimensions, price) —— 保持 5 元组向后兼容。
+    info 是拼好的纯文本（可直接塞进 LLM prompt）；抓不到介绍时返回空串。
 
     v2.12.10：改用真实浏览器内核加载（反爬免疫），requests 仅作后备。
     v2.12.11：新增 price（页面标价）。
+    v2.12.22：新增 extras_out（填充 ASIN/重量/组件/变体/评分/评论）与
+              with_reviews（是否额外抓评论页）。不传则行为与旧版完全一致。
     """
     html, engine = _get_page_html(url_or_asin, timeout)
     soup = BeautifulSoup(html, "lxml")
@@ -660,7 +859,26 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
         )
     image_url = _extract_image(soup, html)
     dimensions = _extract_dimensions(soup, html)
-    price = _extract_price(soup, html, extract_asin(url_or_asin))
+    asin = extract_asin(url_or_asin)
+    price = _extract_price(soup, html, asin)
+
+    # v2.12.22：填充扩展数据（重量/组件/变体/评分来自本页，评论正文需另抓评论页）
+    if extras_out is not None:
+        try:
+            extras_out.update({
+                "asin": asin,
+                "weight": _extract_weight(soup),
+                "components": _extract_components(soup),
+                "variants": _extract_variants(soup, html),
+                "ratings": _extract_ratings(soup),
+            })
+        except Exception:
+            pass
+        if with_reviews:
+            try:
+                extras_out["reviews"] = fetch_reviews(asin, timeout=min(timeout, 25.0))
+            except Exception:
+                extras_out["reviews"] = {"reviews": [], "negative": [], "positive": []}
 
     parts: list[str] = []
 
@@ -688,6 +906,28 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0) -> tuple[str, str, st
     # 尺寸信息拼进介绍末尾，让 LLM 能读到并换算成厘米
     if dimensions:
         parts.append("· 产品尺寸（详情页标注）: " + dimensions)
+
+    # v2.12.22：重量/组件/变体/评分/差评也拼进介绍，让 LLM 读懂产品并给改善建议
+    if extras_out is not None:
+        if extras_out.get("weight"):
+            parts.append("· 产品重量: " + str(extras_out["weight"]))
+        if extras_out.get("components"):
+            parts.append("· 包含组件: " + str(extras_out["components"]))
+        var = extras_out.get("variants") or {}
+        if var.get("count"):
+            parts.append(f"· 变体规格（{var.get('dim', '规格')}）共 {var['count']} 种: "
+                         + ", ".join(var.get("values", [])))
+        rt = extras_out.get("ratings") or {}
+        if rt.get("avg") or rt.get("count"):
+            parts.append(f"· 客户评价: 平均 {rt.get('avg', '?')} 星 / {rt.get('count', '?')} 条评价")
+        rev = extras_out.get("reviews") or {}
+        neg = rev.get("negative") or []
+        if neg:
+            parts.append("· 差评（1-3星，供改善参考）:")
+            for item in neg[:6]:
+                star = item.get("stars", "?")
+                body = re.sub(r"\s+", " ", item.get("body", ""))[:220]
+                parts.append(f"    - [{star}星] {body}")
 
     info = "\n".join(parts)
     if len(info) > _INFO_MAX_CHARS:

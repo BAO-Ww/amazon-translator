@@ -541,12 +541,15 @@ def _js_ss_post_login(email: str, password: str) -> str:
 
 def login_with_credentials(url: str, email: str, password: str,
                            marker: str = "/w/user/login",
-                           timeout: int = 60) -> bool:
+                           timeout: int = 60, ui_pump=None) -> bool:
     """内置内核自动登录卖家精灵，返回是否成功离开登录页。
 
-    关键点：点击提交会导航走，window.__ss_result 随之销毁，因此不能用
-    webview_eval_on 读返回值判定。改为：提交后轮询 wv.URL()，
-    一旦离开 /w/user/login（且仍在 sellersprite.com）= 登录成功。
+    v2.12.22 死机修复：登录工作在主线程的 runloop 泵里跑，旧版最长泵
+    60+8+15=83 秒且只泵 Cocoa、不驱动 Tk → 界面冻结（用户说"下线就死机"）。
+    三处改动：
+      ① ui_pump 回调：每轮泵 Cocoa 后驱动一次 Tk（update_idletasks），界面不冻结；
+      ② 砍掉已验证无效的兜底填表循环（站点走滑块验证码，btn.click 卡住，空耗 15s）；
+      ③ 超时收紧：加载 60→20s、POST 8→6s，失败快速返回。
     """
     if sys.platform != "darwin":
         return False
@@ -560,23 +563,30 @@ def login_with_credentials(url: str, email: str, password: str,
                 while time.time() < end:
                     NSRunLoop.currentRunLoop().runMode_beforeDate_(
                         NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
+                    # 关键：让 Tk 主循环也能处理事件，否则界面冻结 = 死机
+                    if ui_pump is not None:
+                        try:
+                            ui_pump()
+                        except Exception:
+                            pass
 
+            load_timeout = min(timeout, 20)
             with _WK_LOCK:
                 wv = _mac_prepare()
                 wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
                 t0 = time.time()
-                while time.time() - t0 < timeout and wv.isLoading():
+                while time.time() - t0 < load_timeout and wv.isLoading():
                     pump(0.2)
-                pump(2.0)
-                # v2.12.20：不再依赖站点表单 submit（异步滑块验证码会卡住），
+                pump(1.0)
                 # 直接在页面上下文 POST 登录接口，cookie 落进同一个 data store。
+                # 不再依赖站点表单 submit（异步滑块验证码会卡住）。
                 box: dict = {}
                 wv.evaluateJavaScript_completionHandler_(
                     _js_ss_post_login(email, password),
                     lambda r, e: box.update(r=r, e=e))
                 t1 = time.time()
-                while time.time() - t1 < 8 and not box.get("r"):
-                    pump(0.5)
+                while time.time() - t1 < 6 and not box.get("r"):
+                    pump(0.4)
                 resp = str(box.get("r") or "")
                 # 服务器返回后台欢迎页（含 /v2/welcome）= 登录成功
                 if ("200|" in resp and
@@ -585,21 +595,10 @@ def login_with_credentials(url: str, email: str, password: str,
                     # 让内核真的进后台，后续 webview_eval_on 带登录态 cookie
                     wv.loadRequest_(NSURLRequest.requestWithURL_(
                         NSURL.URLWithString_("https://www.sellersprite.com/v2/welcome")))
-                    pump(3.0)
+                    pump(2.0)
                     return
-                # 兜底：若 POST 失败，尝试填表点击（老路径）
-                wv.evaluateJavaScript_completionHandler_(
-                    _js_fill_login(email, password), lambda *_: None)
-                t2 = time.time()
-                while time.time() - t2 < 15:
-                    pump(0.5)
-                    try:
-                        cur = str(wv.URL().absoluteString() or "")
-                    except Exception:
-                        cur = ""
-                    if cur and "sellersprite.com" in cur and marker not in cur:
-                        _LOGIN_RESULT["ok"] = True
-                        return
+                # POST 失败即返回 False（旧的填表兜底走滑块验证码，只会空耗 15 秒）
+                _LOGIN_RESULT["ok"] = False
         except Exception as e:
             print(f"[ss-login] inner error: {type(e).__name__}: {e}", flush=True)
 
@@ -607,10 +606,12 @@ def login_with_credentials(url: str, email: str, password: str,
     _LOGIN_RESULT["ok"] = False
     AppHelper.callAfter(start)
     t0 = time.time()
-    while time.time() - t0 < timeout + 15:
+    while time.time() - t0 < min(timeout, 20) + 12:
         if _LOGIN_RESULT["ok"]:
             return True
-        time.sleep(0.3)
+        # 等待循环在 worker 线程，绝不在这里碰 Tk（跨线程调用会崩）；
+        # Tk 刷新只由主线程 start().pump 里的 ui_pump 驱动。
+        time.sleep(0.2)
     return False
 
 
@@ -628,7 +629,7 @@ _LOGIN_RESULT = {"ok": False}
 def open_login_window(url: str, title: str = "登录",
                       login_url_marker: str = "/w/user/login",
                       on_success=None, timeout: int = 600,
-                      credentials: dict | None = None) -> bool:
+                      credentials: dict | None = None, ui_pump=None) -> bool:
     """返回 True = 已用内置内核自动提交登录；False = 已用系统浏览器打开，需用户确认。"""
     if credentials and credentials.get("email") and credentials.get("password"):
         def worker():
@@ -639,7 +640,7 @@ def open_login_window(url: str, title: str = "登录",
                 ok = login_with_credentials(
                     url, credentials.get("email", ""),
                     credentials.get("password", ""),
-                    login_url_marker, timeout=min(60, timeout))
+                    login_url_marker, timeout=min(60, timeout), ui_pump=ui_pump)
             except Exception as e:
                 print(f"[ss-login] error: {type(e).__name__}: {e}", flush=True)
                 ok = False

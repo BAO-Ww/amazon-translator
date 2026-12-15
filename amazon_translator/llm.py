@@ -55,7 +55,10 @@ _PROMPT_TEMPLATE = (
     "    ⑥ 买家想要这个功能时，还会用什么别的词来搜它？（同义叫法/同类替代品的叫法）\n"
     "  标题里常同时出现『商品本身』和『它适配的主产品』，必须分清——商品本体才配进精准档。\n"
     "  understanding 字段要把①②③④⑤都写出来（where=③、more=④、advice=⑤）。\n"
-    "  intro_zh：把卖家介绍逐条翻成中文（每条一行）；没有介绍材料时给空字符串。\n\n"
+    "  intro_zh：把卖家介绍逐条翻成中文（每条一行）；没有介绍材料时给空字符串。\n"
+    "  ⑦ 若【产品介绍】里附有『差评（1-3星，供改善参考）』，逐条读懂客户不满，\n"
+    "     写出 review_advice：给卖家的具体改善清单——每条差评对应的可落地改进点\n"
+    "     （质量/尺寸/配件/说明/包装等），中文分号隔开，2-5 条；没有差评材料给空字符串。\n\n"
 
     "【铁律 —— precise/main/related 三档必须是标题里连续出现的原文】\n"
     "  这三档的每个关键词都必须是**标题字符串中紧挨着连在一起的一串词**，原样照抄。\n"
@@ -154,7 +157,7 @@ _PROMPT_TEMPLATE = (
     "{title}\n"
     "{info}\n"
     "严格只输出一个 JSON（不要任何其它文字、不要 Markdown 代码块）：\n"
-    '{{"translation": "中文译文", "understanding": {{"what": "这个产品是什么（中文，≤20字）", "use": "干什么用（中文，一句话）", "where": "用在哪里——装在什么设备/什么场景（中文，一句话）", "size": "产品尺寸大小（中文；英寸要换算成厘米，格式如「9英寸（约22.9厘米）」；没有就写未见标注）", "more": "还能用在哪里——合理延伸的其它用途场景（中文，1-2句）", "advice": "给卖家的建议——适合什么人群/市场、标题该突出什么卖点（中文，1-2句）", "alt": "同类替代品/其它叫法（中文，顿号分隔，2-4个）", "intro_zh": "产品介绍中文翻译（逐条一行；无介绍材料给空字符串）"}}, "precise": ["..."], "main": ["..."], "related": ["..."], "similar": ["..."], "kw_zh": {{"英文关键词": "中文", ...}}}}'
+    '{{"translation": "中文译文", "understanding": {{"what": "这个产品是什么（中文，≤20字）", "use": "干什么用（中文，一句话）", "where": "用在哪里——装在什么设备/什么场景（中文，一句话）", "size": "产品尺寸大小（中文；英寸要换算成厘米，格式如「9英寸（约22.9厘米）」；没有就写未见标注）", "more": "还能用在哪里——合理延伸的其它用途场景（中文，1-2句）", "advice": "给卖家的建议——适合什么人群/市场、标题该突出什么卖点（中文，1-2句）", "alt": "同类替代品/其它叫法（中文，顿号分隔，2-4个）", "intro_zh": "产品介绍中文翻译（逐条一行；无介绍材料给空字符串）", "review_advice": "差评改善清单——基于差评给卖家的具体可落地改进点（中文分号隔开2-5条；无差评给空字符串）"}}, "precise": ["..."], "main": ["..."], "related": ["..."], "similar": ["..."], "kw_zh": {{"英文关键词": "中文", ...}}}}'
 )
 
 # 有产品介绍时拼进 {info} 占位符的块；无介绍时传空串
@@ -195,7 +198,7 @@ class _LLMCache:
         # 同标题可能来自不同链接（产品介绍不同），把介绍内容也编进键。
         import hashlib
         info_tag = hashlib.md5(_normalize(info).encode("utf-8")).hexdigest()[:8] if info else "-"
-        return f"{model}::pv12::{_normalize(title)}::{info_tag}"
+        return f"{model}::pv13::{_normalize(title)}::{info_tag}"
 
     def get(self, model: str, title: str, info: str = ""):
         k = self._key(model, title, info)
@@ -475,6 +478,7 @@ class LLMClient:
                 "advice": str(raw_u.get("advice", "") or "").strip(),
                 "alt": str(raw_u.get("alt", "") or "").strip(),
                 "intro_zh": str(raw_u.get("intro_zh", "") or "").strip(),
+                "review_advice": str(raw_u.get("review_advice", "") or "").strip(),
             }
         elif isinstance(raw_u, str) and raw_u.strip():
             understanding = {"what": raw_u.strip(), "use": "", "alt": ""}
