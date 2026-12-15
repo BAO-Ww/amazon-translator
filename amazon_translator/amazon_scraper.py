@@ -260,18 +260,30 @@ def _get_page_html(url_or_asin: str, timeout: float = 10.0):
 
 
 def _extract_title(soup) -> str:
-    """从页面里识别产品标题（三层兜底 + 反爬假标题识别）。"""
+    """从页面里识别产品标题（三层兜底 + 反爬假标题识别）。
+
+    v2.12.27 修复"标题没读全面"：#productTitle 可能被页面 JS 改写成
+    当前变体的短标题，或精简版页面只渲染了一部分；og:title 是 Amazon
+    官方完整产品名。两者都取，取更长的那个，避免拿到残缺标题。
+    """
     el = soup.select_one("#productTitle")
     title = el.get_text(strip=True) if el else ""
+    _title_src = "productTitle" if title else ""
 
-    if not title:
-        og = soup.find("meta", attrs={"property": "og:title"})
-        if og and og.get("content"):
-            title = og["content"].strip()
+    og = soup.find("meta", attrs={"property": "og:title"})
+    og_title = og["content"].strip() if (og and og.get("content")) else ""
+    # 两个候选都有效时取更长的（og:title 几乎总是完整官方名）
+    if og_title and (not title or len(og_title) > len(title)):
+        if title:
+            print(f"[title] #productTitle({len(title)}) < og:title({len(og_title)}), 用 og:title",
+                  flush=True)
+        title = og_title
+        _title_src = "og:title"
 
     if not title and soup.title and soup.title.string:
         title = soup.title.string.strip()
         title = re.sub(r"\s*[\-:|]\s*Amazon\.com.*$", "", title, flags=re.I).strip()
+        _title_src = "page-title"
 
     # Amazon 反爬场景：会把 #productTitle 注入成 "Amazon.com" / "Amazon.com. Spend less. Smile more."
     # 这种不是产品标题，必须识别并丢弃，引导用户手动粘贴
@@ -279,6 +291,8 @@ def _extract_title(soup) -> str:
         if re.match(r"^Amazon\.com(\s*[\.\-:].*)?$", title, re.I) or "spend less" in title.lower():
             title = ""
 
+    if title:
+        print(f"[title] src={_title_src or 'unknown'} len={len(title)}", flush=True)
     return title
 
 
