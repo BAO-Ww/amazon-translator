@@ -23,7 +23,7 @@ from .translator import Translator
 from .keywords import extract_keywords_tiered
 from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
 from .webview_fetcher import (
-    configure_proxy, register_tk_root, cancel_pending,
+    configure_proxy, register_tk_root, cancel_pending, fetch_cancelled,
 )
 from .llm import LLMClient, DEFAULT_MODEL
 from . import config as app_config
@@ -657,13 +657,11 @@ class App:
 
         self.input_text = self._make_text_box(
             left_box, label="原文", text_lines=6, side="top",
-            placeholder="双击粘贴标题/亚马逊链接 · 单击复制",
+            placeholder="单击空白处粘贴标题/亚马逊链接",
         )
-        # v2.12.22：原文框改为「单击复制 / 双击粘贴」（原单击直接粘贴）。
-        # 单击延迟 260ms 执行复制，给双击留取消窗口；双击时取消复制定时器再粘贴。
-        self._input_click_after = None
+        # v2.12.40：原文框改为「单击空白处直接粘贴」（用户指定）。
+        # 原来的单击复制 / 双击粘贴已移除；点在文字上则是正常光标定位。
         self.input_text.bind("<Button-1>", self._on_input_click, add="+")
-        self.input_text.bind("<Double-Button-1>", self._on_input_double, add="+")
 
         self.output_text = self._make_text_box(
             right_box, label="译文", text_lines=5, readonly=True, side="top",
@@ -790,8 +788,19 @@ class App:
 
         def _on_kw_wheel(e):
             try:
+                c = self._kw_canvas
+                bbox = c.bbox("all")
+                content_h = bbox[3] if bbox else 0
+                top, bottom = c.yview()
+                # v2.12.40（用户反馈）：内容已全部显示时不滚；到顶/到底不空滚
+                if content_h <= c.winfo_height():
+                    return
                 delta = -1 if e.delta > 0 else 1
-                self._kw_canvas.yview_scroll(delta, "units")
+                if delta < 0 and top <= 0.001:
+                    return
+                if delta > 0 and bottom >= 0.999:
+                    return
+                c.yview_scroll(delta, "units")
             except Exception:
                 pass
         self._kw_wheel = _on_kw_wheel
@@ -890,8 +899,20 @@ class App:
 
         def _on_wheel(e):
             try:
+                c = self._und_canvas
+                bbox = c.bbox("all")
+                content_h = bbox[3] if bbox else 0
+                top, bottom = c.yview()
+                # v2.12.40（用户反馈）：内容已全部显示时滚轮不再空滚；
+                # 已到顶/到底也不再继续滚（滚不动就是滚不动）
+                if content_h <= c.winfo_height():
+                    return
                 delta = -1 if e.delta > 0 else 1
-                self._und_canvas.yview_scroll(delta, "units")
+                if delta < 0 and top <= 0.001:
+                    return
+                if delta > 0 and bottom >= 0.999:
+                    return
+                c.yview_scroll(delta, "units")
             except Exception:
                 pass
         self._und_wheel = _on_wheel
@@ -1260,6 +1281,22 @@ class App:
         # ---- Amazon 抓取代理（真实内核抓取出英文页的关键开关） ----
         tk.Frame(card, bg=C_CARD, height=18).pack(fill="x")
 
+        # v2.12.40：亚马逊登录窗口——登录态 Cookie 与抓取内核共用同一持久
+        # 存储，登录一次 = 抓取带"老熟人"身份，基本不再被拦截
+        tk.Label(card, text="亚马逊账号登录（防拦截）", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(anchor="w")
+        tk.Label(
+            card,
+            text="自己浏览器从不被拦、软件却被拦？因为亚马逊认'熟客'。点下面按钮"
+                 "打开登录窗口，登录一次你的亚马逊账号（登录完直接关窗口即可），"
+                 "之后抓取都带登录身份，基本不会再被拦截。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=480, justify="left",
+        ).pack(anchor="w", pady=(2, 6))
+        Pill(card, "打开亚马逊登录窗口", C_BRAND, "#ffffff",
+              _FONTS.f["sub"], on_click=self._open_amazon_login,
+              padx=12, pady=6).widget.pack(anchor="w")
+
         tk.Label(card, text="Amazon 抓取代理", bg=C_CARD, fg=C_TEXT,
                  font=_FONTS.f["ui"]).pack(anchor="w")
         tk.Label(
@@ -1307,6 +1344,29 @@ class App:
         self._update_src_var.set(app_config.get_update_source())
         self._settings_hint.configure(
             text=f"已恢复默认更新源：{app_config.get_update_source()}", fg=C_SUCCESS)
+
+    def _open_amazon_login(self):
+        """v2.12.40：启动独立登录进程（login_helper.py，pywebview）。
+
+        不能在 Tk 进程里开原生 NSWindow——Tk autorelease pool 换代时会
+        释放悬空 ObjC 对象 → SIGSEGV（历史崩溃 3 份日志栈顶一致）。
+        独立进程自带完整 Cocoa 事件循环，与 Tk 零交集；config 里配了
+        amazon_login 凭据时窗口会自动填表登录，成功后自动关窗并导出
+        Cookie，主程序抓取前注入（见 webview_fetcher._inject_saved_login_cookies）。
+        """
+        try:
+            import subprocess
+            import sys as _sys
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            subprocess.Popen(
+                [_sys.executable, "-m", "amazon_translator.login_helper"],
+                cwd=root,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._flash_status("登录窗口已打开：自动登录中，成功后窗口自动关闭")
+        except Exception as e:
+            self._flash_status(f"登录窗口启动失败：{e}", color="#c0392b")
 
     def _save_update_source(self):
         """保存更新源地址并立即测试连通性（后台线程，结果回主线程）。"""
@@ -1447,33 +1507,25 @@ class App:
             txt.insert("1.0", txt._placeholder)
             txt.configure(fg=C_PLACE)
 
-    def _on_input_click(self, _e=None):
-        """v2.12.22：单击原文框 → 延迟 260ms 复制框内文字（给双击留取消窗口）。"""
-        if getattr(self, "_input_click_after", None):
-            try:
-                self.root.after_cancel(self._input_click_after)
-            except Exception:
-                pass
-        self._input_click_after = self.root.after(260, self._copy_input_text)
+    def _on_input_click(self, e=None):
+        """v2.12.40：单击原文框空白处 → 直接粘贴剪贴板内容并翻译提取。
 
-    def _on_input_double(self, _e=None):
-        """v2.12.22：双击原文框 → 取消单击复制，粘贴剪贴板内容并翻译提取。"""
-        if getattr(self, "_input_click_after", None):
-            try:
-                self.root.after_cancel(self._input_click_after)
-            except Exception:
-                pass
-            self._input_click_after = None
-        self._paste_to_input()
-
-    def _copy_input_text(self):
-        """单击原文框真正执行的动作：把框里现有文字复制到剪贴板。"""
-        self._input_click_after = None
-        text = self.input_text.get("1.0", "end").strip()
-        if not text or getattr(self.input_text, "_placeholder_on", False):
+        判定"空白处"：框是空的（占位符状态）或点击位置在文字末尾之后。
+        点在已有文字上 = 正常光标定位，不做任何特殊动作（复制功能已移除）。
+        """
+        txt = self.input_text
+        if getattr(txt, "_placeholder_on", False):
+            self._paste_to_input()
             return
-        self._copy_to_clipboard(text, note="✓ 已复制原文")
-        self._flash_status("已复制原文")
+        if e is None:
+            return
+        try:
+            click_idx = txt.index(f"@{e.x},{e.y}")
+            end_idx = txt.index("end-1c")
+            if txt.compare(click_idx, ">=", end_idx):
+                self._paste_to_input()
+        except Exception:
+            pass
 
     def _paste_to_input(self):
         """双击原文框真正执行的动作：剪贴板内容覆盖并立即翻译提取。
@@ -1645,11 +1697,11 @@ class App:
         if inner_w < 200:
             inner_w = 1560  # 上下布局后理解列为全宽，兜底按全宽取值
 
-        # ---- v2.12.29 四排布局（用户 12-15 指定）：
-        #   首图按原始比例显示在最顶（多大图片就多大，不裁正方形）
-        #   排1(5列)：是什么/干什么用/用在哪里/还能用/替代品
-        #   排2(5列)：页面标价/尺寸大小/产品重量/客户评价/ASIN
-        #   排3(4列)：变体规格/差评改善建议/选品建议/商品链接
+        # ---- 四排布局（v2.12.40 用户截图指定重排）：
+        #   首图在最左，高度 = 排1+排2 总高度
+        #   排1(6列缩小)：产品 / 价格 / 尺寸 / 重量 / 评价 / ASIN
+        #   排2(4列)：用途 / 场景 / 拓展 / 替代
+        #   排3(4列)：变体规格(中文) / 改善建议 / 选品建议 / 商品链接
         #   排4(整行)：产品介绍
         rows: list[list[tuple[str, str, str]]] = [[], [], []]
 
@@ -1676,58 +1728,81 @@ class App:
                 return
             grid_box = tk.Frame(parent or body, bg=C_PAGE)
             grid_box.pack(fill="x")
-            for c in range(ncols):
-                grid_box.columnconfigure(c, weight=1, uniform=tag)
             gap = 8
             base_w = inner_w if avail is None else avail
-            col_w = max(90, (base_w - gap * (ncols - 1)) // ncols)
+            extra = max(200, base_w - gap * (ncols - 1))
+            # v2.12.40 二次调整（用户截图指定）：不再强制等宽——
+            # 按内容长度分配列宽，短值（价格/重量）小格、长文本大格
+            def _est_w(s: str) -> int:
+                w = 0
+                for ch in str(s):
+                    w += 14 if ord(ch) > 0x2E80 else 7  # 中文全宽 / ASCII 半宽
+                return w
+            desired = []
+            for label, text, fg in items:
+                lines = str(text).split("\n")
+                lw = max((_est_w(ln) for ln in lines), default=40)
+                desired.append(max(76, min(320, lw + 30)))
+            # 按比例摊到整行宽度，过窄的托底、过宽的收顶
+            sum_d = sum(desired) or 1
+            widths = [max(84, int(extra * d / sum_d)) for d in desired]
+            while sum(widths) > extra:
+                im = max(range(len(widths)), key=lambda i: widths[i])
+                widths[im] -= 8
+            for c, w in enumerate(widths):
+                grid_box.columnconfigure(c, weight=max(1, w))
             for idx, (label, text, fg) in enumerate(items):
                 r, c = divmod(idx, ncols)
                 cell = tk.Frame(grid_box, bg=C_CARD, highlightthickness=1,
-                                highlightbackground=C_BORDER, padx=9, pady=8)
+                                highlightbackground=C_BORDER, padx=7, pady=5)
                 cell.grid(row=r, column=c, sticky="nsew", padx=(0, gap), pady=(0, gap))
                 cell.bind("<MouseWheel>", self._und_wheel, add="+")
                 Pill(cell, label, C_UND_ACC, "#ffffff", _FONTS.f["chip"],
                      padx=5, pady=1).widget.pack(side="top", anchor="w")
-                self._plain_text(cell, text, wrap_px=col_w - 26,
-                                 pady=(6, 0), side="top", fixed_wrap=True)
+                self._plain_text(cell, text, wrap_px=max(70, widths[c] - 24),
+                                 pady=(3, 0), side="top", fixed_wrap=True)
 
         # 收集 4 排字段
-        # 排1：产品 / 用途 / 场景 / 拓展 / 替代
+        # v2.12.40 用户指定重排：
+        #   排1（短格子 6 列缩小）：产品 / 价格 / 尺寸 / 重量 / 评价 / ASIN
+        #   排2（长文本 4 列）：用途 / 场景 / 拓展 / 替代
+        #   首图框高度 = 排1+排2 总高度
         add(0, "产品", fields["what"], C_UND_ACC)
-        add(0, "用途", fields["use"], C_UND_ACC)
-        add(0, "场景", fields["where"], C_UND_ACC)
-        add(0, "拓展", fields["more"], C_UND_ACC)
-        add(0, "替代", fields["alt"], C_UND_ACC)
+        add(1, "用途", fields["use"], C_UND_ACC)
+        add(1, "场景", fields["where"], C_UND_ACC)
+        add(1, "拓展", fields["more"], C_UND_ACC)
+        add(1, "替代", fields["alt"], C_UND_ACC)
 
-        # 排2：价格 / 尺寸 / 重量 / 评价 / ASIN
+        # 排1 续：短格子
         if price:
             price_num = self._only_number(price)
             if price_num:
-                add(1, "价格", price_num, "#a95518")
+                add(0, "价格", price_num, "#a95518")
         dim_text = self._dimensions_only_cm(dimensions) if dimensions else ""
         if not dim_text:
             dim_text = self._dimensions_only_cm(fields["size"])
         if dim_text:
-            add(1, "尺寸", dim_text, "#a95518")
+            add(0, "尺寸", dim_text, "#a95518")
         if extras.get("weight"):
             wt_g = self._weight_to_grams(str(extras["weight"]).strip())
             if wt_g:
-                add(1, "重量", wt_g, "#a95518")
+                add(0, "重量", wt_g, "#a95518")
         rt = extras.get("ratings") or {}
         if rt.get("avg") or rt.get("count"):
             rate_txt = f"{rt.get('avg', '—')} 星 · {rt.get('count', '0')} 条评价"
-            add(1, "评价", rate_txt, "#a95518")
+            add(0, "评价", rate_txt, "#a95518")
         asin_val = str(extras.get("asin", "") or "").strip()
         if asin_val:
-            add(1, "ASIN", asin_val, "#6b4fa0")
-
-        # 排3：规格 / 改善建议 / 选品建议 / 链接
+            add(0, "ASIN", asin_val, "#6b4fa0")
+        # v2.12.40 二次调整：规格也并入第一排（7 列），排3 只剩建议类
         var = extras.get("variants") or {}
         if var.get("count"):
-            var_txt = f"{var['count']} 种：" + ", ".join(
-                str(v) for v in var.get("values", []))
-            add(2, "规格", var_txt, C_UND_ACC)
+            vz = extras.get("variants_zh") or {}
+            var_txt = f"{var['count']} 种：" + "、".join(
+                vz.get(str(v)) or str(v) for v in var.get("values", []))
+            add(0, "规格", var_txt, C_UND_ACC)
+
+        # 排3：改善建议 / 选品建议 / 链接
         review_advice = str(und.get("review_advice", "") or "").strip()
         add(2, "改善建议", review_advice, C_SUCCESS)
         add(2, "选品建议", fields["advice"], C_SUCCESS)
@@ -1755,13 +1830,13 @@ class App:
         right_col = tk.Frame(main_row, bg=C_PAGE)
         right_col.pack(side="left", fill="both", expand=True)
 
-        # 右列：前两排在图片右侧
+        # 右列：前两排在图片右侧（v2.12.40：排1 短格子 7 列、排2 长文本 4 列）
         right_w = max(300, inner_w - 320)  # 预留左侧图片列 300px + padding
-        render_short_grid(rows[0], 5, "r1", parent=right_col, avail=right_w)
-        render_short_grid(rows[1], 5, "r2", parent=right_col, avail=right_w)
+        render_short_grid(rows[0], 7, "r1", parent=right_col, avail=right_w)
+        render_short_grid(rows[1], 4, "r2", parent=right_col, avail=right_w)
 
         # 第三/四排（及客户差评）：跳出左右分栏，占满整行宽度（图片下方区域延长）
-        render_short_grid(rows[2], 4, "r3", avail=inner_w)
+        render_short_grid(rows[2], 3, "r3", avail=inner_w)
         if intro_text:
             field_row("产品介绍", intro_text, C_UND_ACC)
 
@@ -1804,6 +1879,13 @@ class App:
                        width=IMG_BOX_W, height=IMG_BOX_H)
         box.pack(side="top", anchor="w")
         box.pack_propagate(False)
+        self._und_box = box  # 异步补图时按框当前实际尺寸取
+        # v2.12.40 三次调整（用户截图要求"严格对齐"）：图片框高度 =
+        # 两排格子总高度 - 图片卡内衬（pady 8*2 + 描边 2 = 18px）
+        #                          - 最后一排格子自带的底部间隙（8px）。
+        # 不扣这两处的话左列视觉上总比格子高出一小截。
+        self.root.after_idle(self._sync_und_image_height, right_col)
+        self.root.after(220, self._sync_und_image_height, right_col)  # 折行后二次校准
         if self._und_image_url:
             photo = None
             cached = self._image_cache.get(self._und_image_url)
@@ -1835,6 +1917,74 @@ class App:
         # 理解列高度自适应内容：内容少则收缩消除大片空白，内容多则给足空间。
         # 用 after_idle 延后测量（此时控件已完成布局），上限为窗口可用高度的一半。
         self.root.after_idle(self._fit_und_height)
+
+    def _sync_und_image_height(self, right_col: tk.Frame):
+        """v2.12.40：图片框高度严格 = 两排格子总高度 - 图片卡内衬 18px。
+
+        测右列自然需求高度（两排 grid 的实际折行高度），设置图片框后
+        把缓存图按新尺寸铺满。布局变化（文字折行、窗口缩放）后重复调用。
+        """
+        box = getattr(self, "_und_box", None)
+        if box is None:
+            return
+        try:
+            # -18 = 图片卡内衬（pady 8*2 + 描边 2）；-8 = 最后一排格子的底部间隙
+            h = int(right_col.winfo_reqheight()) - 26
+        except Exception:
+            return
+        h = max(90, min(420, h))
+        try:
+            cur = int(box.cget("height") or 0)
+        except Exception:
+            cur = 0
+        if abs(cur - h) >= 3:
+            box.configure(height=h)
+        # 框尺寸在下次 idle 生效，图片铺满延后一拍
+        self.root.after_idle(self._fill_und_image)
+
+    def _photo_cover_from_bytes(self, data: bytes, w: int, h: int):
+        """v2.12.40：图片 bytes → 填充式 PhotoImage（等比放大铺满 w×h，
+        超出部分居中裁掉，不留白边）。失败回退 None。"""
+        try:
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            iw, ih = im.size
+            scale = max(w / iw, h / ih)
+            nw, nh = max(1, int(iw * scale + 0.5)), max(1, int(ih * scale + 0.5))
+            im = im.resize((nw, nh), Image.LANCZOS)
+            left, top = max(0, (nw - w) // 2), max(0, (nh - h) // 2)
+            im = im.crop((left, top, min(nw, left + w), min(nh, top + h)))
+            return ImageTk.PhotoImage(im)
+        except Exception as e:
+            self.log.warning(f"图片填充失败: {e}")
+            return None
+
+    def _fill_und_image(self):
+        """v2.12.40：把缓存里的首图按图片框当前实际尺寸铺满填充。
+
+        图片框随左列 fill+expand 与右侧两排等高；布局变化（折行、缩放）
+        后重复调用即可重铺。无缓存图（还在下载）时由异步 apply 触发。
+        """
+        box = getattr(self, "_und_box", None)
+        if box is None:
+            return
+        try:
+            w, h = int(box.winfo_width()), int(box.winfo_height())
+        except Exception:
+            return
+        if w < 60 or h < 60:
+            return  # 布局还没就绪
+        url = (getattr(self, "_und_image_url", "") or "").strip()
+        data = self._image_cache.get(url) if url else None
+        if not data:
+            return
+        photo = self._photo_cover_from_bytes(data, w, h)
+        if photo:
+            self._und_image_ref = photo
+            for ch in box.winfo_children():
+                try:
+                    ch.configure(image=photo, text="")
+                except Exception:
+                    pass
 
     def _photo_from_bytes(self, data: bytes, fit_box=None):
         """图片 bytes → 等比缩放 PhotoImage（主线程调用）。失败返回 None。"""
@@ -1868,7 +2018,16 @@ class App:
                 # 渲染代号不匹配 = 用户已经换了新查询，旧图作废
                 if img_gen != getattr(self, "_und_img_gen", -1):
                     return
-                photo = self._photo_from_bytes(data, fit_box=(UND_IMG_BOX_W, UND_IMG_BOX_H)) if data else None
+                # v2.12.40：优先按框实际尺寸铺满填充；框还没布局好就先等比塞入
+                try:
+                    bw, bh = int(self._und_box.winfo_width()), int(self._und_box.winfo_height())
+                except Exception:
+                    bw, bh = 0, 0
+                photo = None
+                if data and bw >= 60 and bh >= 60:
+                    photo = self._photo_cover_from_bytes(data, bw, bh)
+                if photo is None and data:
+                    photo = self._photo_from_bytes(data, fit_box=(UND_IMG_BOX_W, UND_IMG_BOX_H))
                 if photo:
                     self._und_image_ref = photo
                     lbl.configure(image=photo, text="")
@@ -2318,10 +2477,11 @@ class App:
         }
         for tier, kws in kws_by_tier.items():
             fg = tier_fg.get(tier, C_TEXT)
-            # 只收集规格（display/fg/原文），胶囊由 _reflow_tier 两遍法重建到行容器
+            # v2.12.39：大小写/空白容错查找（模型返回的键偶尔与关键词不完全一致）
+            zh_ci = {str(k).strip().lower(): v for k, v in (kw_zh or {}).items()}
             specs = []
             for kw in kws:
-                z = kw_zh.get(kw, "")
+                z = kw_zh.get(kw, "") or zh_ci.get(kw.strip().lower(), "")
                 display = f"{kw}\n{z}" if z else kw
                 specs.append((display, fg, kw))
             self._tier_chips[tier] = specs
@@ -2544,8 +2704,15 @@ class App:
         self._busy = True
         self._job_seq += 1
         seq = self._job_seq  # 本任务序号：取消/新任务后旧 worker 的消息按序号丢弃
-        self._llm_cancel.clear()   # v2.12.36：新任务复位取消标志
-        self._flash_status("翻译中…（点『取消』可中止）", color=C_BRAND_PR)
+        self._llm_cancel.clear()   # v2.12.39：新任务复位取消标志
+        self._job_t0 = time.monotonic()
+        self._job_kind = kind      # fetch / translate（计时器文案用）
+        self._job_tick()
+        if kind == "fetch":
+            # v2.12.40：记住本次抓取链接，被反爬拦截后倒计时自动重试一次
+            self._last_fetch_payload = payload
+            self._last_fetch_seq = seq
+            self._auto_retried_seq = 0
         # 显示并启动进度条 + 取消按钮（覆盖 _flash_status 2.5s 自动清空）
         self._set_busy_ui(True)
 
@@ -2585,6 +2752,37 @@ class App:
                             for tier in ("precise", "main", "related", "similar"):
                                 if not kws.get(tier):
                                     kws[tier] = offline.get(tier, [])[:4]
+                            # v2.12.40（用户截图：主宽词整卡消失）：离线也补不出的
+                            # 档位从标题前几个词派生，四档卡永远齐、不再缺卡
+                            if not kws.get("main"):
+                                toks = [t for t in re.split(r"[^A-Za-z0-9]+", title)
+                                        if t]
+                                if len(toks) >= 2:
+                                    kws["main"] = [" ".join(toks[:3]),
+                                                   " ".join(toks[:2])]
+                                elif toks:
+                                    kws["main"] = [toks[0]]
+                            if not kws.get("similar") and kws.get("related"):
+                                kws["similar"] = list(kws["related"])[:4]
+                    except Exception:
+                        pass
+                    # v2.12.40：规格值中文化（如 2-arm → 双臂款）——后台线程逐条
+                    # 翻译，不卡 UI；翻译结果挂 extras["variants_zh"]，渲染时映射
+                    try:
+                        var = extras.get("variants") or {}
+                        vals = [str(v).strip() for v in (var.get("values") or [])
+                                if str(v).strip()]
+                        if vals:
+                            vz = {}
+                            for v in vals[:12]:
+                                try:
+                                    zh = self.translator.translate(v)
+                                except Exception:
+                                    zh = ""
+                                if zh and not zh.startswith("[翻译失败]") and zh != v:
+                                    vz[v] = zh
+                            if vz:
+                                extras["variants_zh"] = vz
                     except Exception:
                         pass
                     # v2.12.26：卖家精灵数据词/自动毛利率查询已随在线功能移除
@@ -2593,16 +2791,38 @@ class App:
                         (title, pinfo, img_url, dims, price), engine, extras)))
                     self._job_q.put(("idle", (seq,)))
                 elif kind == "fetch":
-                    # 链接 → 抓标题 + 产品介绍 + 首图 URL + 尺寸 + 标价
-                    # v2.12.22：额外抓 ASIN/重量/组件/变体/评分/评论差评（extras_out）
+                    # v2.12.40（用户要求"不要报错，要它自己搞定"+"不能落离线
+                    # 数据，必须读到详情页"）：被亚马逊限流时不报错、不降级——
+                    # 抓取链内部静默重试，间隔 30s→60s→90s 逐次放宽（限流一般
+                    # 几分钟内解封），期间计时器一直显示"抓取中…Ns"，取消随时
+                    # 可中断睡眠。四轮全失败才真正报错（之后还有 60s 自动重试）。
                     asin = extract_asin(str(payload or "")) or ""
-                    extras: dict = {}
-                    try:
-                        title, pinfo, img_url, dims, price = fetch_product(
-                            payload, extras_out=extras, with_reviews=True)
-                    except TypeError:
-                        # 兼容旧签名（防御性）：无 extras 参数时退回 5 元组
-                        title, pinfo, img_url, dims, price = fetch_product(payload)
+                    waits = (0, 30, 60, 90)
+                    title = pinfo = img_url = dims = price = ""
+                    fetch_err: Exception | None = None
+                    for wait in waits:
+                        if wait:
+                            for _ in range(wait * 2):
+                                if fetch_cancelled():
+                                    break
+                                time.sleep(0.5)
+                            if fetch_cancelled():
+                                raise RuntimeError("任务已取消")
+                        extras = {}
+                        try:
+                            try:
+                                (title, pinfo, img_url, dims, price) = fetch_product(
+                                    payload, extras_out=extras, with_reviews=True)
+                            except TypeError:
+                                # 兼容旧签名（防御性）：无 extras 参数时退回 5 元组
+                                (title, pinfo, img_url, dims, price) = fetch_product(payload)
+                            fetch_err = None
+                            break
+                        except Exception as ex:
+                            fetch_err = ex
+                            continue
+                    if fetch_err is not None:
+                        raise fetch_err
                     extras.setdefault("asin", asin)
                     self._job_q.put(("done_fetch", (seq, title, pinfo, img_url,
                                                     dims, price, asin, extras)))
@@ -2613,6 +2833,47 @@ class App:
                 self._job_q.put(("idle", (seq,)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _auto_retry_fetch(self, seconds: int = 60):
+        """v2.12.40：被亚马逊拦截后倒计时自动重试同一条链接（一次）。
+
+        限流是按 IP 的，dp→预热→搜索→卡片四道自愈都拦时只能等解封；
+        与其让用户干盯着，软件自己倒计时重试。期间用户手动提交任何
+        新任务（busy=True）倒计时自动作废。
+        """
+        self._auto_retry_deadline = time.monotonic() + seconds
+        self._auto_retry_token = getattr(self, "_auto_retry_token", 0) + 1
+        tok = self._auto_retry_token
+
+        def tick():
+            if tok != self._auto_retry_token or self._busy:
+                return  # 用户已手动开始新任务，倒计时作废
+            left = self._auto_retry_deadline - time.monotonic()
+            if left <= 0:
+                self._submit_job("fetch", self._last_fetch_payload)
+                return
+            try:
+                self._status_lbl.configure(
+                    text=f"被亚马逊拦截，{left:.0f} 秒后自动重试同一条链接",
+                    fg="#c0392b")
+            except Exception:
+                pass
+            self.root.after(500, tick)
+
+        tick()
+
+    def _job_tick(self):
+        """v2.12.39：任务计时器——抓取/翻译期间状态栏实时跳秒。"""
+        if not self._busy:
+            return
+        t = time.monotonic() - self._job_t0
+        label = "抓取中" if getattr(self, "_job_kind", "") == "fetch" else "翻译中"
+        try:
+            self._status_lbl.configure(
+                text=f"{label}… {t:.0f}s（点『取消』可中止）", fg=C_BRAND_PR)
+            self._status_clear_after = self.root.after(500, self._job_tick)
+        except Exception:
+            pass
 
     def _cancel_current_job(self):
         """取消进行中的任务：
@@ -2642,6 +2903,15 @@ class App:
             try:
                 translation, kws, kw_zh, und = client.translate_and_keywords(
                     title, product_info, check_cancel=self._llm_cancel.is_set)
+                # v2.12.39：模型漏配中文对照时逐条离线补齐（不再整排纯英文）
+                miss = sum(1 for tks in kws.values() for kw in tks
+                           if not (kw_zh or {}).get(kw))
+                if miss:
+                    extra = self._offline_kw_zh_for(kws)
+                    if extra:
+                        kw_zh = dict(kw_zh or {})
+                        kw_zh.update(extra)
+                        self.log.info(f"kw_zh 缺 {miss} 条，离线补齐 {len(extra)} 条")
                 if translation and any(kws.values()):
                     return translation, kws, kw_zh, und, "llm"
                 # LLM 返回空，明确告诉用户走了离线（不是静默）
@@ -2676,6 +2946,21 @@ class App:
                 if zh and not zh.startswith("[翻译失败]"):
                     kw_zh[kw] = zh
         return kws, kw_zh
+
+    def _offline_kw_zh_for(self, kws_by_tier: dict) -> dict:
+        """v2.12.39：为 LLM 漏配中文的关键词逐条离线补翻译（带缓存与去重）。"""
+        out: dict[str, str] = {}
+        for tier_kws in (kws_by_tier or {}).values():
+            for kw in tier_kws:
+                if kw in out or len(out) >= 16:
+                    continue
+                try:
+                    zh = self.translator.translate(kw)
+                except Exception:
+                    continue
+                if zh and not zh.startswith("[翻译失败]"):
+                    out[kw] = zh
+        return out
 
     def _fallback_with_flag(self, title: str, reason: str):
         """LLM 失败时返回离线结果，并把失败原因塞进 engine 标记，UI 会显示出来。"""
@@ -2745,6 +3030,12 @@ class App:
                                        dimensions=str(dims or ""), price=str(price or ""),
                                        extras=extras)
             msg = f"完成 · {engine}"
+            # v2.12.39：完成时显示全程耗时
+            try:
+                total_t = time.monotonic() - self._job_t0
+                msg += f" · 全程 {total_t:.0f}s"
+            except Exception:
+                pass
             self._flash_status(msg)
         elif kind == "done_fetch":
             # data 是解包后的 (title, pinfo, img_url, dims, price) —— 取字符串本身，别把元组塞进 Text
@@ -2800,6 +3091,12 @@ class App:
             self._set_busy_ui(False)
             msg = str(data[0]) if data else "未知错误"
             self._flash_status(f"出错了：{msg}", color="#c0392b")
+            # v2.12.40：被亚马逊反爬拦截 → 倒计时 60 秒后自动重试同一条链接
+            # （每个链接只自动重试一次，避免反复撞墙加重限流）
+            if ("反爬拦截" in msg and seq == getattr(self, "_last_fetch_seq", None)
+                    and seq != getattr(self, "_auto_retried_seq", -1)):
+                self._auto_retried_seq = seq
+                self._auto_retry_fetch(60)
 
     # -------------------- 心跳 / 看门狗 --------------------
     def _start_watchdog(self):
@@ -2831,6 +3128,18 @@ class App:
                     with open(os.path.join(d, "hang.log"), "a", encoding="utf-8") as f:
                         f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
                                 f"主循环疑似卡死（心跳停滞 >8s）\n")
+                    # v2.12.39：卡死现场全线程栈转储——下次卡死可精确归因
+                    try:
+                        import faulthandler
+                        f2 = open(os.path.join(d, "hang.log"), "a", encoding="utf-8")
+                        try:
+                            f2.write("---- 全线程栈转储 ----\n")
+                            faulthandler.dump_traceback(file=f2)
+                            f2.write("--------------------\n")
+                        finally:
+                            f2.close()
+                    except Exception:
+                        pass
                     self.log.error("主循环疑似卡死（心跳停滞 >8s）")
             except Exception:
                 pass

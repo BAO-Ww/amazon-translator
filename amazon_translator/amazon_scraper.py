@@ -15,6 +15,7 @@ import os
 import re
 import time
 import json
+import random
 import threading
 import requests
 from bs4 import BeautifulSoup
@@ -208,27 +209,43 @@ def _pick_asin_from_search(search_html: str, slug_words: str) -> str:
     return best if best_score >= need else ""
 
 
-def _synthetic_card_html(search_html: str, asin: str) -> str:
+def _synthetic_card_html(search_html: str, asin: str, url_or_asin: str = "") -> str:
     """v2.12.35：dp 页被拦时，直接从搜索结果卡合成最小商品页 HTML。
 
     直连模式下 dp 页稳定被拦，旧自愈要再开一次 dp 页（第三次请求，
     又慢又可能再被拦）。搜索结果卡本身就带完整标题、高清图和价格——
     抠出来合成一个最小商品页，交给现有 _extract_title/_extract_image/
     _extract_price 解析，省掉第三页请求。
+
+    v2.12.40（用户实测标题变成 7 个字符的品牌名）：同一 ASIN 可能命中
+    多张卡（主卡/广告卡），第一张卡的 h2 可能是品牌名或短语——改为
+    收集所有卡的 h2 候选（含 aria-label）取最长的；仍太短（<15 字符）
+    就用 URL 里的商品名 slug 兜底。
     """
     if not search_html or not asin:
         return ""
     import html as _html
+    best_title = ""
     for m in re.finditer(r'data-asin="' + re.escape(asin) + r'"', search_html):
         seg = search_html[m.end():m.end() + 8000]
-        # 标题：搜索卡的 h2（通常是完整标题）
-        title = ""
-        mt = re.search(r"<h2[^>]*>(.*?)</h2>", seg, re.S)
-        if mt:
-            title = re.sub(r"<[^>]+>", " ", mt.group(1))
-            title = _html.unescape(re.sub(r"\s+", " ", title)).strip()
-        if not title:
-            continue
+        # 标题：搜索卡的 h2（aria-label 常带完整标题，内文是渲染版）
+        for mt in re.finditer(r"<h2([^>]*)>(.*?)</h2>", seg, re.S):
+            attrs, inner = mt.group(1), mt.group(2)
+            ma = re.search(r'aria-label="([^"]+)"', attrs)
+            cand = _html.unescape(re.sub(r"\s+", " ", re.sub(
+                r"<[^>]+>", " ", ma.group(1) if ma else inner))).strip()
+            if cand and len(cand) > len(best_title):
+                best_title = cand
+        if len(best_title) >= 15:
+            break   # 够长 = 真标题，不用再翻后面的卡
+    title = best_title
+    # 最后兜底：URL 路径里的商品名 slug（搜索自愈就是靠它搜到的）
+    if len(title) < 15:
+        slug_words = _extract_slug_words(url_or_asin)
+        if slug_words and len(" ".join(slug_words)) > len(title):
+            title = " ".join(slug_words)
+    for m in re.finditer(r'data-asin="' + re.escape(asin) + r'"', search_html):
+        seg = search_html[m.end():m.end() + 8000]
         # 图片：data-old-hires 最高清 → dynamic-image 第一键 → 普通 src
         img = ""
         mi = (re.search(r'data-old-hires="([^"]+)"', seg)
@@ -318,6 +335,16 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
             return timeout
         return max(0.0, deadline - time.monotonic())
 
+    def _human_pause(lo: float = 1.2, hi: float = 2.6):
+        """v2.12.40 真人节奏：抓取链各阶段之间随机停顿。
+
+        零间隔连发是机器人最显眼的特征，也是触发限流的主因；
+        停顿同时给限流一个冷却窗口。取消或预算不足（<15s）时跳过。
+        """
+        if fetch_cancelled() or _left() < 15.0:
+            return
+        time.sleep(random.uniform(lo, hi))
+
     # 语言由 webview_fetcher 里的 AppleLanguages 偏好控制（en-US），
     # Amazon 会按中国 IP 强制下发中文页，URL 参数压不住，必须从偏好层解决
     from .applog import setup_logger
@@ -338,6 +365,7 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
     # v2.12.35：先逛首页领会话 Cookie（假真人预热，每进程一次），
     # 再带 Cookie 重试 dp——重试成功率显著高于裸重试
     if _left() >= 12.0:
+        _human_pause(1.2, 2.4)      # 真人节奏：dp 被拦后像人一样歇口气再动
         _warm_up_session(min(timeout, max(5.0, _left())))
         t_retry = time.monotonic()
         html = webview_fetch(target, min(timeout, max(5.0, _left())))
@@ -353,6 +381,7 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
     # ASIN 失效自愈 + 直连被拦兜底：用 URL 里的商品名 slug 搜索
     slug = _extract_slug_words(url_or_asin)
     if slug and _left() >= 8.0:
+        _human_pause(1.5, 3.0)      # 真人节奏：换搜索页前像人一样翻一下
         t_search = time.monotonic()
         search_html = webview_fetch(
             f"https://www.amazon.{tld}/s?k=" + requests.utils.quote(slug),
@@ -367,6 +396,7 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
             if card and _left() >= 10.0:
                 # 弊端缓解：仍试一次详情页——预热攒的 Cookie 可能已让它放行；
                 # 放行 = 全量数据（尺寸/重量/评价），仍被拦才落卡片（只亏 3~5s）
+                _human_pause(1.2, 2.4)   # 真人节奏：搜索结果点进详情的动作间隔
                 html = webview_fetch(
                     f"https://www.amazon.{tld}/dp/{real_asin}",
                     min(timeout, max(5.0, _left())))
@@ -377,12 +407,15 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
                     log.info("搜索卡保底就绪，详情页争取成功 → 全量数据")
                     return html, "webview"
             if card:
-                _FETCH_DIAG["card"] = True   # 详情页最终被拦 → 数据来自搜索卡
-                log.info("搜索完成（耗时 %.1fs）→ 详情页仍被拦，落搜索卡数据（ASIN %s）",
-                         time.monotonic() - t_search, real_asin)
-                return card, "webview"
+                # v2.12.40（用户指定"不能离线模式，一定要读取到的"）：
+                # 搜索卡保底撤销——不落降级数据（尺寸/重量/介绍会缺）。
+                # 详情页被拦就抛错，交给外层静默重试链（30s→60s→90s）
+                # 继续读到全量数据为止。
+                _FETCH_DIAG["card"] = True
+                log.info("详情页仍被拦 → 不落搜索卡（要求全量数据），外层静默重试")
             # 卡片拿不到（搜索页结构异常，罕见）→ 最后再试一次 dp
             if _left() >= 5.0:
+                _human_pause(1.2, 2.4)
                 html = webview_fetch(
                     f"https://www.amazon.{tld}/dp/{real_asin}",
                     min(timeout, max(5.0, _left())))
@@ -391,6 +424,11 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
                     return "", ""
                 if html and not is_bot_or_invalid(html):
                     return html, "webview"
+    # v2.12.40：走到这里 = 详情页所有自愈手段都被拦。明确抛反爬错误，
+    # 交给 worker 外层静默重试链（30s→60s→90s），不落降级数据
+    log.info("详情页全链路被拦 → 抛反爬错误，外层静默重试接手")
+    raise RuntimeError(
+        "Amazon 反爬拦截（详情页持续被拦），正在自动重试，请稍候")
     return "", ""
 
 
@@ -410,14 +448,23 @@ def _get_page_html(url_or_asin: str, timeout: float = 10.0,
     会把慢网络下的一次查询拖到几分钟）。
     """
     _ensure_engine_proxy()
+    global _LAST_FETCH_END
+    # v2.12.40 真人节奏：距上次页面加载不足 2.5 秒先补足间隔——机器人特征是
+    # 连续粘贴链接时"秒接秒抓"零间隔连发，这是触发限流的主因；预算充裕才停
+    gap = time.monotonic() - _LAST_FETCH_END
+    if gap < 2.5 and (deadline is None or deadline - time.monotonic() > 30):
+        time.sleep(2.5 - gap)
     if webview_available():
         wv_timeout = min(max(30.0, timeout * 3), 45.0)
         if deadline is not None:
             wv_timeout = min(wv_timeout, max(5.0, deadline - time.monotonic()))
-        html, engine = _webview_fetch_product_page(url_or_asin, timeout=wv_timeout,
-                                                   deadline=deadline)
-        if html:
-            return html, engine
+        try:
+            html, engine = _webview_fetch_product_page(url_or_asin, timeout=wv_timeout,
+                                                       deadline=deadline)
+            if html:
+                return html, engine
+        finally:
+            _LAST_FETCH_END = time.monotonic()
     soup, html = _fetch_page(url_or_asin, timeout)  # 旧 requests 路径兜底
     return html, "requests"
 
@@ -534,7 +581,16 @@ def _extract_dimensions(soup, html: str = "") -> str:
         val = (val or "").replace("\u200e", "").replace("\u200f", " ")
         k = key.strip()
         v = val.strip()
-        if not v or _DIMS_EXCLUDE_RE.match(k):
+        if not v:
+            return False
+        # 数量类字段永不当作尺寸（哪怕值碰巧是三段数字）
+        if re.search(r"quantity|number of items|件数", k, re.I):
+            return False
+        # v2.12.38：值本身就是标准三段（数字 x 数字 x 数字 + 单位）时，
+        # 只要不是"数量"类字段就认——有些商品把三围写在 Size/规格 键下
+        if _DIMS_TEXT_RE.search(v):
+            return True
+        if _DIMS_EXCLUDE_RE.match(k):
             return False
         if not _DIMS_KEYS_RE.search(k) and not _DIMS_TEXT_RE.search(v):
             return False
@@ -584,6 +640,11 @@ def _extract_dimensions(soup, html: str = "") -> str:
         m = _DIMS_TEXT_RE.search(html)
         if m:
             return m.group(0).strip()
+        # v2.12.38：页面内嵌 JSON 兜底（"dimensions": "3.5 x 2.2 x 1.1 in"）
+        for m in re.finditer(r'"[^"]*[Dd]imensions[^"]*"\s*:\s*"([^"]{4,80})"', html):
+            v = m.group(1)
+            if _DIMS_TEXT_RE.search(v):
+                return v.strip()
     return ""
 
 
@@ -1065,6 +1126,7 @@ _PRODUCT_CACHE_LOCK = threading.Lock()
 
 # v2.12.34：本次抓取诊断——dp 页是否撞上狗页/拦截页（用于提示用户配代理）
 _FETCH_DIAG = {"dog": False, "card": False}
+_LAST_FETCH_END = 0.0   # v2.12.40：上次页面加载完成时刻（全局真人节奏用）
 
 
 def _product_cache_key(url_or_asin: str, with_reviews: bool) -> str:
@@ -1118,6 +1180,18 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
         )
     image_url = _extract_image(soup, html)
     dimensions = _extract_dimensions(soup, html)
+    # v2.12.38：自诊断——详情页拿到了但尺寸为空 → 把页面存下来，
+    # 下次抓取后可直接精确定位该商品页的尺寸标记写法
+    if not dimensions and html and len(html) > 20000 \
+            and not _FETCH_DIAG.get("card"):
+        try:
+            import pathlib as _p
+            diag = _p.Path(_config.config_path()).parent / "last_dp.html"
+            diag.write_text(html, errors="ignore")
+            from .applog import setup_logger
+            setup_logger().info("详情页已拿到但尺寸未提取，页面已存 last_dp.html（诊断用）")
+        except Exception:
+            pass
     asin = extract_asin(url_or_asin)
     price = _extract_price(soup, html, asin)
 

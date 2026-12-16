@@ -665,9 +665,17 @@ def extract_keywords_tiered(title: str, top_k: int = 14) -> dict[str, List[str]]
             main.append(kw)
         else:
             related.append(kw)
+    # v2.12.40：最后一道兜底——提取器全军覆没（如单词标题全是停用词）时，
+    # 直接用标题前几个词派生，保证四档卡不再出现整卡消失
+    if not kws:
+        toks = [t for t in re.split(r"[^A-Za-z0-9]+", title or "") if len(t) > 1]
+        if toks:
+            kws = [" ".join(toks[:3]), " ".join(toks[:2])] if len(toks) >= 2 else toks
     # 保证每档至少 1 条（防 visual 空）
     if not precise and kws:
         precise.append(kws[0])
-    if not main and len(kws) > 1:
-        main.append(kws[1])
+    # v2.12.40：主宽词兜底放宽——只要有关键词就保证有 1 条（原 len(kws)>1
+    # 的条件在超短标题下仍会空档，导致"主宽词"整卡消失）
+    if not main and kws:
+        main.append(kws[1] if len(kws) > 1 else kws[0])
     return {"precise": precise, "main": main, "related": related}

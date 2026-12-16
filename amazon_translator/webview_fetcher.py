@@ -251,9 +251,62 @@ def _mac_prepare():
                         _pump_events(0.05)
                 except Exception:
                     pass
+            _inject_saved_login_cookies(store)
         except Exception:
             pass
     return _WK["wv"]
+
+
+_LOGIN_COOKIE_MTIME = {"v": 0.0}
+
+
+def _inject_saved_login_cookies(store) -> None:
+    """v2.12.40：把 login_helper 导出的亚马逊登录 Cookie 注入抓取内核。
+
+    用户在独立登录进程（login_helper.py，pywebview，与 Tk 隔离）里登录
+    一次亚马逊，登录态 Cookie 导出到 config 目录 amazon_cookies.json；
+    这里在内核初始化时按文件 mtime 增量注入（文件没变不重复注入）。
+    登录态（at-main/x-main/session-id）= 亚马逊眼里的"老熟人"身份，
+    直连抓取基本不再被拦。
+    """
+    try:
+        import pathlib as _p
+        cfg = _p.Path(_config_path())
+        f = cfg / "amazon_cookies.json"
+        if not f.exists():
+            return
+        mtime = f.stat().st_mtime
+        if mtime <= _LOGIN_COOKIE_MTIME["v"]:
+            return  # 没更新过，不重复注入
+        cookies = json.loads(f.read_text(encoding="utf-8"))
+        if not isinstance(cookies, list):
+            return
+        from Foundation import NSHTTPCookie
+        n = 0
+        for props in cookies:
+            try:
+                cookie = NSHTTPCookie.cookieWithProperties_(props)
+                if cookie is None:
+                    continue
+                store.httpCookieStore().setCookie_completionHandler_(
+                    cookie, lambda _u=None: None)   # 异步批量注入，不逐个等待
+                n += 1
+            except Exception:
+                continue
+        _LOGIN_COOKIE_MTIME["v"] = mtime
+        from .applog import setup_logger
+        setup_logger().info("已注入 %d 条亚马逊登录 Cookie（抓取带登录态）", n)
+    except Exception:
+        pass
+
+
+def _config_path() -> str:
+    try:
+        from .config import config_dir
+        return str(config_dir())
+    except Exception:
+        import os
+        return os.path.expanduser("~/Library/Application Support/AmazonTranslator")
 
 
 def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
@@ -474,6 +527,13 @@ def _dispatch_to_main(fn):
 
 
 def _mac_fetch_locked(url: str, timeout: float = 45.0, token=None) -> str:
+    # v2.12.40：每次抓取前检查登录 Cookie 文件有没有更新（登录完成后
+    # 无需重启软件，下次抓取自动带上登录态）
+    try:
+        from WebKit import WKWebsiteDataStore
+        _inject_saved_login_cookies(WKWebsiteDataStore.defaultDataStore())
+    except Exception:
+        pass
     if threading.current_thread() is threading.main_thread():
         box: dict = {}
         done = threading.Event()
@@ -681,3 +741,4 @@ def _do_fetch(url: str, timeout: float, token=None) -> str:
     if sys.platform == "win32":
         return _win_fetch(url, timeout, token)
     return ""
+
