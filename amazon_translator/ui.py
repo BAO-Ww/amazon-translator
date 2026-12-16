@@ -430,6 +430,7 @@ class App:
         self._job_q: queue.Queue = queue.Queue()
         self._busy = False
         self._job_seq = 0          # 任务序号：取消/新任务后旧 worker 的结果按序号丢弃
+        self._llm_cancel = threading.Event()   # v2.12.36：翻译阶段真取消（逐片检查）
         self._pending_translate = False  # busy 期间有新输入：idle 后自动补翻
         self._auto_timer = None
         self._auto_last = ""
@@ -1764,6 +1765,14 @@ class App:
         if intro_text:
             field_row("产品介绍", intro_text, C_UND_ACC)
 
+        # v2.12.36：直连被拦降级说明——不静默，让用户知道哪些行是因拦截缺失
+        if extras.get("_lite"):
+            field_row("数据说明",
+                      "本次直连被亚马逊拦截，商品详情页打不开；标题/图片/价格/"
+                      "评分/评价已从搜索结果和评论页取到，尺寸/重量/产品介绍"
+                      "只存在于详情页，暂时拿不到",
+                      C_SUB)
+
         # 客户差评：保留为独占整行（未列入用户指定 4 排，但信息重要）
         rev = extras.get("reviews") or {}
         neg = rev.get("negative") or []
@@ -2535,6 +2544,7 @@ class App:
         self._busy = True
         self._job_seq += 1
         seq = self._job_seq  # 本任务序号：取消/新任务后旧 worker 的消息按序号丢弃
+        self._llm_cancel.clear()   # v2.12.36：新任务复位取消标志
         self._flash_status("翻译中…（点『取消』可中止）", color=C_BRAND_PR)
         # 显示并启动进度条 + 取消按钮（覆盖 _flash_status 2.5s 自动清空）
         self._set_busy_ui(True)
@@ -2616,6 +2626,7 @@ class App:
         self._job_seq += 1
         self._busy = False
         self._pending_translate = False
+        self._llm_cancel.set()   # v2.12.36：翻译流式循环逐片检查，秒停
         try:
             cancel_pending()
         except Exception:
@@ -2626,13 +2637,18 @@ class App:
     def _do_translate(self, title: str, product_info: str = ""):
         client = self.llm_client
         if client:
+            if self._llm_cancel.is_set():
+                return ("", {}, "", {}, "cancelled")
             try:
-                translation, kws, kw_zh, und = client.translate_and_keywords(title, product_info)
+                translation, kws, kw_zh, und = client.translate_and_keywords(
+                    title, product_info, check_cancel=self._llm_cancel.is_set)
                 if translation and any(kws.values()):
                     return translation, kws, kw_zh, und, "llm"
                 # LLM 返回空，明确告诉用户走了离线（不是静默）
                 return self._fallback_with_flag(title, "llm_empty")
             except Exception as e:
+                if self._llm_cancel.is_set():
+                    return ("", {}, "", {}, "cancelled")
                 # LLM 抛错，明确告诉用户走了离线 + 错误原因（不要静默 pass）
                 return self._fallback_with_flag(title, f"llm_error: {str(e)[:80]}")
         result = self.translator.translate(title)

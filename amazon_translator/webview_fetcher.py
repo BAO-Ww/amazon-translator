@@ -83,6 +83,19 @@ _WK_LOCK = threading.RLock()  # v2.12.16：串行化内核操作（登录 + 抓�
 _UI = {"root": None, "pumping": False}
 _TOKEN_LOCK = threading.Lock()
 _CURRENT_TOKEN = {"token": None}
+# v2.12.36：全局取消标志。cancel 一次 = 整条抓取链（dp→预热→重试→搜索→卡片）
+# 全部立刻停，不再被"下一页新 token"吞掉取消效果。
+_CANCEL_FLAG = {"flag": False}
+
+
+def fetch_cancelled() -> bool:
+    """查询用户是否刚按过「取消」（跨多个 webview_fetch 调用持续有效）。"""
+    return _CANCEL_FLAG["flag"]
+
+
+def reset_cancel_flag():
+    """新任务开始时清取消标志（每个 fetch_product = 一个新任务）。"""
+    _CANCEL_FLAG["flag"] = False
 
 # v2.12.33：单页加载上限。正常 Amazon 页面 3~8 秒加载完；超过 15 秒还没完
 # 多半是代理断流/网络挂起，继续等只会把一次查询拖到几分钟（用户实测）。
@@ -116,6 +129,7 @@ def cancel_pending():
         tok = _CURRENT_TOKEN["token"]
     if tok is not None:
         tok.cancel()
+        _CANCEL_FLAG["flag"] = True   # v2.12.36：整条抓取链都停
 
 
 def _pump_events(sec: float, token=None) -> bool:

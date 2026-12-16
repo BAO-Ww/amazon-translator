@@ -22,6 +22,7 @@ from bs4 import BeautifulSoup
 from . import config as _config
 from .webview_fetcher import (
     webview_available, webview_fetch, is_bot_or_invalid, configure_proxy,
+    fetch_cancelled, reset_cancel_flag,
 )
 
 # 真人浏览器指纹：UA 池（桌面 Chrome / Edge / 移动 Safari），同一次会话内固定一个
@@ -242,6 +243,15 @@ def _synthetic_card_html(search_html: str, asin: str) -> str:
                        seg, re.S)
         if mp:
             price = _html.unescape(mp.group(1)).strip()
+        # 评分/评论数（搜索卡普遍带；容错正则，卡上没有就空着）
+        rating = ""
+        mr = re.search(r'([\d.]+)\s*out of 5', seg, re.I)
+        if mr:
+            rating = mr.group(1)
+        count = ""
+        mc = re.search(r'([\d,]+)\s*(?:global\s+)?ratings', seg, re.I)
+        if mc:
+            count = mc.group(1)
         esc = lambda s: _html.escape(s, quote=True)
         parts = ["<html><head><title>", esc(title), " : Amazon.com</title>",
                  '<meta property="og:title" content="', esc(title), '">',
@@ -252,6 +262,13 @@ def _synthetic_card_html(search_html: str, asin: str) -> str:
         if price:
             parts += ['<span class="a-price"><span class="a-offscreen">',
                       esc(price), "</span></span>"]
+        # 评分标记：_extract_ratings 读这两个 id，评分行直连也能显示
+        if rating:
+            parts += ['<span id="acrPopover"><span class="a-icon-alt">',
+                      esc(rating), " out of 5 stars</span></span>"]
+        if count:
+            parts += ['<span id="acrCustomerReviewText">', esc(count),
+                      " ratings</span>"]
         parts.append("</body></html>")
         return "".join(parts)
     return ""
@@ -284,10 +301,10 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
                                 deadline: float | None = None):
     """真实内核抓 dp 页。返回 (html, engine)；引擎失败返回 ("", "")。
 
-    流程：dp 页 → 被拦则首页预热+重试 dp → 无效且 URL 带 slug 时搜索自愈
-    → 搜索卡直接合成数据（省掉第三页）。
-    v2.12.35：最多 4 个页面请求（dp + 首页预热 + dp 重试 + 搜索页；
-    卡片合成不再开页），且预热每进程只做一次。
+    流程：dp 页 → 被拦则首页预热+重试 dp → 搜索自愈 → 搜索卡直接合成数据
+    → 卡片拿不到才开第三页 dp。
+    v2.12.36：卡片合成提前（dp 连续被拦时不再开第三页）；每阶段检查用户
+    取消（取消一次整条链立刻停）；每阶段耗时写 app.log。
     v2.12.33：deadline 总预算——每页实际超时取 min(timeout, 剩余预算)，
     剩余不足 8 秒就不再自愈，杜绝"一次查询跑几分钟"。
     """
@@ -303,40 +320,77 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
 
     # 语言由 webview_fetcher 里的 AppleLanguages 偏好控制（en-US），
     # Amazon 会按中国 IP 强制下发中文页，URL 参数压不住，必须从偏好层解决
+    from .applog import setup_logger
+    log = setup_logger()
     target = f"https://www.amazon.{tld}/dp/{asin}"
+    t_dp = time.monotonic()
     html = webview_fetch(target, min(timeout, max(5.0, _left())))
-    if html and is_bot_or_invalid(html):
-        _FETCH_DIAG["dog"] = True   # v2.12.34：dp 页被拦/404 狗页，记入诊断
-        # v2.12.35：被拦 → 先逛首页领会话 Cookie（假真人预热，每进程一次），
-        # 再带 Cookie 重试 dp——重试成功率显著高于裸重试
-        if _left() >= 12.0:
-            _warm_up_session(min(timeout, max(5.0, _left())))
-            html2 = webview_fetch(target, min(timeout, max(5.0, _left())))
-            if html2 and not is_bot_or_invalid(html2):
-                return html2, "webview"
+    if fetch_cancelled():
+        log.info("抓取被用户取消（dp 阶段）")
+        return "", ""
     if html and not is_bot_or_invalid(html):
         return html, "webview"
+    blocked_t = time.monotonic() - t_dp
+    if html:
+        _FETCH_DIAG["dog"] = True   # dp 页被拦/404 狗页，记入诊断
+        log.info("dp 页被拦（耗时 %.1fs）→ 首页预热+重试", blocked_t)
 
-    # ASIN 失效自愈：用户复制的链接偶有 ASIN 损坏（404 狗页），
-    # 用 URL 里的商品名 slug 搜索，找重合度最高的真实商品
+    # v2.12.35：先逛首页领会话 Cookie（假真人预热，每进程一次），
+    # 再带 Cookie 重试 dp——重试成功率显著高于裸重试
+    if _left() >= 12.0:
+        _warm_up_session(min(timeout, max(5.0, _left())))
+        t_retry = time.monotonic()
+        html = webview_fetch(target, min(timeout, max(5.0, _left())))
+        if fetch_cancelled():
+            log.info("抓取被用户取消（dp 重试阶段）")
+            return "", ""
+        retry_t = time.monotonic() - t_retry
+        if html and not is_bot_or_invalid(html):
+            log.info("预热后 dp 重试成功（耗时 %.1fs）", retry_t)
+            return html, "webview"
+        log.info("dp 重试仍被拦（耗时 %.1fs）→ 搜索自愈", retry_t)
+
+    # ASIN 失效自愈 + 直连被拦兜底：用 URL 里的商品名 slug 搜索
     slug = _extract_slug_words(url_or_asin)
     if slug and _left() >= 8.0:
+        t_search = time.monotonic()
         search_html = webview_fetch(
             f"https://www.amazon.{tld}/s?k=" + requests.utils.quote(slug),
             min(timeout, max(5.0, _left())))
+        if fetch_cancelled():
+            log.info("抓取被用户取消（搜索阶段）")
+            return "", ""
         real_asin = _pick_asin_from_search(search_html, slug)
-        if real_asin and _left() >= 5.0:
-            html = webview_fetch(
-                f"https://www.amazon.{tld}/dp/{real_asin}",
-                min(timeout, max(5.0, _left())))
-            if html and not is_bot_or_invalid(html):
-                return html, "webview"
-            # v2.12.35：第二个 dp 页也被拦 → 直接从搜索卡合成商品数据，
-            # 不再开第三页（省 3~8 秒，且第三页大概率同样被拦）
+        if real_asin:
+            # v2.12.36：搜索卡合成 = 保底数据（标题/图/价格，秒出）
             card = _synthetic_card_html(search_html, real_asin)
+            if card and _left() >= 10.0:
+                # 弊端缓解：仍试一次详情页——预热攒的 Cookie 可能已让它放行；
+                # 放行 = 全量数据（尺寸/重量/评价），仍被拦才落卡片（只亏 3~5s）
+                html = webview_fetch(
+                    f"https://www.amazon.{tld}/dp/{real_asin}",
+                    min(timeout, max(5.0, _left())))
+                if fetch_cancelled():
+                    log.info("抓取被用户取消（详情页争取阶段）")
+                    return "", ""
+                if html and not is_bot_or_invalid(html):
+                    log.info("搜索卡保底就绪，详情页争取成功 → 全量数据")
+                    return html, "webview"
             if card:
-                print("[抓取] dp 页再次被拦，改用搜索结果卡直接取数据", flush=True)
+                _FETCH_DIAG["card"] = True   # 详情页最终被拦 → 数据来自搜索卡
+                log.info("搜索完成（耗时 %.1fs）→ 详情页仍被拦，落搜索卡数据（ASIN %s）",
+                         time.monotonic() - t_search, real_asin)
                 return card, "webview"
+            # 卡片拿不到（搜索页结构异常，罕见）→ 最后再试一次 dp
+            if _left() >= 5.0:
+                html = webview_fetch(
+                    f"https://www.amazon.{tld}/dp/{real_asin}",
+                    min(timeout, max(5.0, _left())))
+                if fetch_cancelled():
+                    log.info("抓取被用户取消（dp 兜底阶段）")
+                    return "", ""
+                if html and not is_bot_or_invalid(html):
+                    return html, "webview"
     return "", ""
 
 
@@ -998,7 +1052,7 @@ _PRODUCT_CACHE_MAX = 200
 _PRODUCT_CACHE_LOCK = threading.Lock()
 
 # v2.12.34：本次抓取诊断——dp 页是否撞上狗页/拦截页（用于提示用户配代理）
-_FETCH_DIAG = {"dog": False}
+_FETCH_DIAG = {"dog": False, "card": False}
 
 
 def _product_cache_key(url_or_asin: str, with_reviews: bool) -> str:
@@ -1026,12 +1080,14 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
     t_start = time.monotonic()
     _FETCH_BUDGET = 60.0
     deadline = t_start + _FETCH_BUDGET
+    reset_cancel_flag()   # v2.12.36：新任务清全局取消标志
 
     def _left() -> float:
         return max(0.0, deadline - time.monotonic())
 
     key = _product_cache_key(url_or_asin, with_reviews)
     _FETCH_DIAG["dog"] = False
+    _FETCH_DIAG["card"] = False
     with _PRODUCT_CACHE_LOCK:
         hit = _PRODUCT_CACHE.get(key)
     if hit and time.time() - hit[0] < _PRODUCT_CACHE_TTL:
@@ -1071,6 +1127,9 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
                 extras_out["url"] = f"https://www.amazon.{tld}/dp/{asin}"
             elif str(url_or_asin).lower().startswith("http"):
                 extras_out["url"] = str(url_or_asin).strip()
+            # v2.12.36：本次数据来自搜索卡（详情页被拦）→ UI 显示降级说明
+            if _FETCH_DIAG.get("card"):
+                extras_out["_lite"] = True
         except Exception:
             pass
         if with_reviews and _left() >= 12.0:

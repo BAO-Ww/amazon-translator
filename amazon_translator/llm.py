@@ -264,10 +264,15 @@ class LLMClient:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        # v2.12.36：流式总时长上限。流式只约束相邻两片间隔（self.timeout），
+        # 若模型一片一片慢慢挤，总时长可以拖几分钟而任何超时都不触发
+        # （18:09 实测：译文卡 4 分钟无任何报错日志）。60s 内没出完整结果
+        # 就按超时处理 → 触发降级/离线兜底。
+        self.total_timeout = 60.0
 
     # ------------------------------------------------------------------
     def translate_and_keywords(
-        self, title: str, product_info: str = ""
+        self, title: str, product_info: str = "", check_cancel=None
     ) -> tuple[str, dict[str, list[str]], dict[str, str], dict]:
         """返回 (中文翻译, {precise, main, related, similar}, kw_zh, understanding)。
 
@@ -291,7 +296,8 @@ class LLMClient:
         content = ""
         for attempt in (1, 2):
             try:
-                content = self._chat(title, product_info=product_info)
+                content = self._chat(title, product_info=product_info,
+                                     check_cancel=check_cancel)
                 last_err = None
                 break
             except LLMError as e:
@@ -306,7 +312,8 @@ class LLMClient:
                     try:
                         _log(f"{self.model} 触发降级（{msg[:80]}），自动改用 {FALLBACK_MODEL}")
                         content = self._chat(title, model=FALLBACK_MODEL,
-                                             product_info=product_info)
+                                             product_info=product_info,
+                                             check_cancel=check_cancel)
                         last_err = None
                         break
                     except LLMError as e2:
@@ -385,7 +392,8 @@ class LLMClient:
 
     # ------------------------------------------------------------------
     def _chat(self, title: str, model: str | None = None,
-              extra_note: str = "", product_info: str = "") -> str:
+              extra_note: str = "", product_info: str = "",
+              check_cancel=None) -> str:
         info_block = _INFO_BLOCK_TEMPLATE.format(info=product_info) if product_info else ""
         prompt = _PROMPT_TEMPLATE.format(title=title, info=info_block) + extra_note
         url = f"{self.base_url}/chat/completions"
@@ -408,6 +416,9 @@ class LLMClient:
         last_err = ""
         # 429（1305 容量限流）带 1.5s/3s 退避重试 2 次，全部撞墙才抛给上层（触发降级/离线兜底）
         for attempt in range(3):
+            # v2.12.36：用户点了取消 → 立即放弃，不再发新请求
+            if check_cancel is not None and check_cancel():
+                raise LLMError("任务已取消")
             try:
                 r = requests.post(url, json=payload, headers=headers,
                                   timeout=self.timeout, stream=True)
@@ -430,8 +441,15 @@ class LLMClient:
 
             # 读取 SSE 流：每行 "data: {...}"，拼 delta.content
             parts: list[str] = []
+            t_stream = time.monotonic()
             try:
                 for raw in r.iter_lines(decode_unicode=True):
+                    # v2.12.36：总时长上限 + 取消检查（逐片执行，随片生效）
+                    if check_cancel is not None and check_cancel():
+                        raise LLMError("任务已取消")
+                    if time.monotonic() - t_stream > self.total_timeout:
+                        raise LLMError(
+                            f"大模型总时长超 {self.total_timeout:.0f}s（timed out）")
                     if not raw:
                         continue
                     line = raw[5:].strip() if raw.startswith("data:") else raw.strip()
