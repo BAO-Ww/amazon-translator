@@ -1705,13 +1705,13 @@ class App:
                 neg_lines.append(f"[{star}星] {rev_body}")
             field_row("差评", "\n".join(neg_lines), "#c0392b")
 
-        # 首图按左列固定宽度等比缩放，填满左侧区域（真实产品图多为方图，正好填满）
-        img_box_w = 300
+        # 首图高度固定两行（约 130px），宽度按图片比例，等比缩放不裁切不拉伸
+        img_box = (280, 130)
         self._und_image_ref = None  # 防 GC
         self._und_image_url = (image_url or "").strip()
         self._und_click_after = None
         if self._und_image_url:
-            photo = self._load_web_image(self._und_image_url, fit_w=img_box_w)
+            photo = self._load_web_image(self._und_image_url, fit_box=img_box)
             if photo:
                 self._und_image_ref = photo
                 img_card = self._und_mini_card(img_col)
@@ -1916,16 +1916,20 @@ class App:
             return requests.get(url, timeout=timeout, headers=headers)
 
     def _load_web_image(self, url: str, size=(140, 140), natural: bool = False,
-                        fit_h: int = 0, fit_w: int = 0):
+                        fit_h: int = 0, fit_w: int = 0, fit_box=None):
         """下载首图并缩放为 PhotoImage（主线程调用，tk 图片对象需主线程创建）。
         natural=True：按原始宽高比，不裁正方形；
-        fit_h>0：按目标高等比缩放；fit_w>0：按目标宽等比缩放（用于填满左列）。"""
+        fit_h/fit_w：按目标高/宽等比缩放；
+        fit_box=(w,h)：等比缩放装进固定框（不裁切、不拉伸）——两行高度展示用。"""
         try:
             r = self._image_http_get(url)
             if r.status_code != 200 or not r.content:
                 return None
             im = Image.open(io.BytesIO(r.content)).convert("RGB")
-            if fit_w and fit_w > 0:
+            if fit_box:
+                bw, bh = fit_box
+                im.thumbnail((bw, bh), Image.LANCZOS)
+            elif fit_w and fit_w > 0:
                 h = max(1, int(im.height * fit_w / im.width))
                 im = im.resize((fit_w, h), Image.LANCZOS)
             elif fit_h and fit_h > 0:
