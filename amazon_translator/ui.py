@@ -22,7 +22,9 @@ from PIL import Image, ImageDraw, ImageTk
 from .translator import Translator
 from .keywords import extract_keywords_tiered
 from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
-from .webview_fetcher import configure_proxy
+from .webview_fetcher import (
+    configure_proxy, register_tk_root, cancel_pending,
+)
 from .llm import LLMClient
 from . import config as app_config
 from . import __version__
@@ -413,6 +415,10 @@ def _chip(parent, text, bg, fg, on_click=None, copy_text=None):
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
+        # v2.12.31：抓取期间让 WKWebView 与 Tk 交替泵事件，界面不再点不动
+        register_tk_root(root)
+        # v2.12.31：首图 bytes 缓存——渲染时下载一次，复制/放大直接复用（复制慢的根因）
+        self._image_cache: dict[str, bytes] = {}
         self.log = setup_logger()
         _init_fonts()  # 命名字体就绪（读 config 的 font_scale），后续所有控件引用共享 Font 对象
         self.translator = Translator(source="auto", target="zh-CN")
@@ -587,12 +593,23 @@ class App:
 
         # 翻译进度条（默认隐藏；翻译时显示并持续转圈，点击可取消当前翻译）
         # 自绘进度条：替代 ttk.Progressbar，避免 macOS aqua theme 下 indeterminate 模式的黑块渲染 bug
-        self._progress = _ProgressBar(right, width=90, height=6)
-        self._progress.pack(side="right", padx=(0, 6))
-        self._progress.pack_forget()
+        # v2.12.31：进度条 + 取消按钮放进同一个容器，显隐时 pack 顺序不会乱
+        self._busy_box = tk.Frame(right, bg=C_CARD)
+        self._progress = _ProgressBar(self._busy_box, width=90, height=6)
+        self._progress.pack(side="left")
         for _w in (self._progress, self._progress._bar):
             _w.configure(cursor="hand2")
             _w.bind("<Button-1>", lambda e: self._cancel_current_job())
+
+        # 显式「取消」按钮：抓取/翻译中显示，配合
+        # webview_fetcher.cancel_pending() 真中断底层 WKWebView 请求
+        self._btn_cancel = Pill(
+            self._busy_box, "取消", "#fde8e6", "#c0392b", _FONTS.f["sub"],
+            on_click=self._cancel_current_job, padx=10, pady=3,
+        )
+        self._btn_cancel.widget.pack(side="left", padx=(6, 0))
+        self._busy_box.pack(side="right", padx=(0, 6))
+        self._busy_box.pack_forget()
 
         # API 状态（点击可改 key）
         self._api_lbl = tk.Label(
@@ -1705,19 +1722,28 @@ class App:
                 neg_lines.append(f"[{star}星] {rev_body}")
             field_row("差评", "\n".join(neg_lines), "#c0392b")
 
-        # 首图高度固定两行（约 130px），宽度按图片比例，等比缩放不裁切不拉伸
-        img_box = (280, 130)
+        # 首图固定框：不管图片原始多大/什么比例，都等比缩放塞进这个固定框
+        # （框尺寸 = 两行字段高度，约 110×110），框不随图片变化
+        # 实测用户截图红框：196px 宽 × 180~195px 高（含卡片 padding）
+        # 卡片 padding 10*2 + 描边 1*2 + pady 8*2 = 宽 +22 / 高 +18
+        # → 内壁固定 174×162，卡片最终约 196×180，正好等于截图框
+        IMG_BOX_W, IMG_BOX_H = 174, 162
         self._und_image_ref = None  # 防 GC
         self._und_image_url = (image_url or "").strip()
         self._und_click_after = None
         if self._und_image_url:
-            photo = self._load_web_image(self._und_image_url, fit_box=img_box)
+            photo = self._load_web_image(self._und_image_url, fit_box=(IMG_BOX_W, IMG_BOX_H))
             if photo:
                 self._und_image_ref = photo
                 img_card = self._und_mini_card(img_col)
                 img_card.bind("<MouseWheel>", self._und_wheel, add="+")
-                lbl = tk.Label(img_card, image=photo, bg=C_CARD, cursor="hand2")
-                lbl.pack(side="top", anchor="w")
+                # 固定尺寸容器：撑住框，不随图片长宽塌陷
+                box = tk.Frame(img_card, bg=C_CARD,
+                               width=IMG_BOX_W, height=IMG_BOX_H)
+                box.pack(side="top", anchor="w")
+                box.pack_propagate(False)
+                lbl = tk.Label(box, image=photo, bg=C_CARD, cursor="hand2")
+                lbl.place(relx=0.5, rely=0.5, anchor="center")  # 图片居中于固定框
                 lbl.bind("<Button-1>", self._on_und_image_click)
                 lbl.bind("<Double-Button-1>", self._on_und_image_double)
                 lbl.bind("<MouseWheel>", self._und_wheel, add="+")
@@ -1895,6 +1921,13 @@ class App:
             vals = [v * 2.54 for v in vals]
         return " x ".join(f"{v:.1f}".rstrip("0").rstrip(".") for v in vals) + " 厘米"
 
+    def _remember_image_bytes(self, url: str, data: bytes):
+        """缓存图片原始 bytes（最多留 12 张，防止长会话无限增长）。"""
+        self._image_cache[url] = data
+        if len(self._image_cache) > 12:
+            for old in list(self._image_cache)[:-12]:
+                self._image_cache.pop(old, None)
+
     @staticmethod
     def _image_http_get(url: str, timeout: int = 15):
         """图片下载统一走这里：GUI 从 Dock 启动没有代理环境变量，必须显式用配置代理。"""
@@ -1922,10 +1955,15 @@ class App:
         fit_h/fit_w：按目标高/宽等比缩放；
         fit_box=(w,h)：等比缩放装进固定框（不裁切、不拉伸）——两行高度展示用。"""
         try:
-            r = self._image_http_get(url)
-            if r.status_code != 200 or not r.content:
-                return None
-            im = Image.open(io.BytesIO(r.content)).convert("RGB")
+            # v2.12.31：渲染时下载一次并缓存 bytes，复制/放大不再重复走网络
+            data = self._image_cache.get(url)
+            if not data:
+                r = self._image_http_get(url)
+                if r.status_code != 200 or not r.content:
+                    return None
+                data = r.content
+                self._remember_image_bytes(url, data)
+            im = Image.open(io.BytesIO(data)).convert("RGB")
             if fit_box:
                 bw, bh = fit_box
                 im.thumbnail((bw, bh), Image.LANCZOS)
@@ -1973,10 +2011,14 @@ class App:
         if not url:
             return
         try:
-            r = self._image_http_get(url, timeout=20)
-            if r.status_code != 200 or not r.content:
-                raise RuntimeError("下载失败")
-            im = Image.open(io.BytesIO(r.content)).convert("RGB")
+            data = self._image_cache.get(url)
+            if not data:
+                r = self._image_http_get(url, timeout=20)
+                if r.status_code != 200 or not r.content:
+                    raise RuntimeError("下载失败")
+                data = r.content
+                self._remember_image_bytes(url, data)
+            im = Image.open(io.BytesIO(data)).convert("RGB")
         except Exception as e:
             self.log.warning(f"大图下载失败: {e}")
             self._flash_status("大图加载失败", color="#c0392b")
@@ -2013,10 +2055,16 @@ class App:
             self._flash_status("没有可复制的图片", color=C_SUB)
             return
         try:
-            r = self._image_http_get(url)
-            if r.status_code != 200 or not r.content:
-                raise RuntimeError("图片下载失败")
-            im = Image.open(io.BytesIO(r.content)).convert("RGBA")
+            # v2.12.31：优先复用渲染时缓存的原始 bytes —— 复制不再重新下载，
+            # 这是"图片复制有点慢"的根因（原来每次点击都走代理同步下载原图）
+            data = self._image_cache.get(url)
+            if not data:
+                r = self._image_http_get(url, timeout=20)
+                if r.status_code != 200 or not r.content:
+                    raise RuntimeError("图片下载失败")
+                data = r.content
+                self._remember_image_bytes(url, data)
+            im = Image.open(io.BytesIO(data)).convert("RGBA")
             buf = io.BytesIO()
             im.save(buf, format="PNG")
             png = buf.getvalue()
@@ -2305,19 +2353,27 @@ class App:
             pass
 
     # -------------------- 后台任务 --------------------
+    def _set_busy_ui(self, busy: bool):
+        """统一显隐进度条与「取消」按钮（v2.12.31）。"""
+        try:
+            if busy:
+                self._busy_box.pack(side="right", padx=(0, 6))
+                self._progress.start()
+            else:
+                self._progress.stop()
+                self._busy_box.pack_forget()
+        except Exception:
+            pass
+
     def _submit_job(self, kind: str, payload: str):
         if self._busy:
             return
         self._busy = True
         self._job_seq += 1
         seq = self._job_seq  # 本任务序号：取消/新任务后旧 worker 的消息按序号丢弃
-        self._flash_status("翻译中…（点击进度条取消）", color=C_BRAND_PR)
-        # 显示并启动进度条（覆盖原 _flash_status 2.5 秒自动清空的问题——慢翻译时也能看到在跑）
-        try:
-            self._progress.pack(side="right", padx=(0, 6))
-            self._progress.start()
-        except Exception:
-            pass
+        self._flash_status("翻译中…（点『取消』可中止）", color=C_BRAND_PR)
+        # 显示并启动进度条 + 取消按钮（覆盖 _flash_status 2.5s 自动清空）
+        self._set_busy_ui(True)
 
         def worker():
             try:
@@ -2374,18 +2430,22 @@ class App:
         threading.Thread(target=worker, daemon=True).start()
 
     def _cancel_current_job(self):
-        """取消进行中的翻译：序号 +1 让在途 worker 的结果被丢弃，立即恢复可输入。
-        （LLM 请求本身无法中断，但结果不再落地——不白屏、不覆盖后续输入）"""
+        """取消进行中的任务：
+        1) 序号 +1，在途 worker 的结果按旧序号丢弃（原有机制）；
+        2) v2.12.31：cancel_pending() 真中断底层抓取（WKWebView stopLoading），
+           不再只是"假取消"等它跑完；
+        3) LLM 请求本身无法中断，但结果不再落地——不白屏、不覆盖后续输入。
+        """
         if not self._busy:
             return
         self._job_seq += 1
         self._busy = False
         self._pending_translate = False
         try:
-            self._progress.stop()
-            self._progress.pack_forget()
+            cancel_pending()
         except Exception:
             pass
+        self._set_busy_ui(False)
         self._flash_status("已取消", color=C_SUB)
 
     def _do_translate(self, title: str, product_info: str = ""):
@@ -2467,12 +2527,8 @@ class App:
 
         if kind == "idle":
             self._busy = False
-            # 隐藏并停止进度条
-            try:
-                self._progress.stop()
-                self._progress.pack_forget()
-            except Exception:
-                pass
+            # 隐藏并停止进度条 + 取消按钮
+            self._set_busy_ui(False)
             # busy 期间用户输入过新内容：现在空闲了，自动补翻
             if self._pending_translate:
                 self._pending_translate = False
@@ -2549,6 +2605,7 @@ class App:
                 self._flash_status("连接失败，请检查网络", color="#c0392b")
         elif kind == "error":
             self._busy = False
+            self._set_busy_ui(False)
             msg = str(data[0]) if data else "未知错误"
             self._flash_status(f"出错了：{msg}", color="#c0392b")
 

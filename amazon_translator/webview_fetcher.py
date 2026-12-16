@@ -76,6 +76,72 @@ _WK = {"wv": None}          # 进程级单例 WKWebView（cookie 跨请求复用
 _PROXY = {"url": ""}        # Amazon 抓取代理（用户本机 FlClash/Clash 混合端口等）
 _WK_LOCK = threading.RLock()  # v2.12.16：串行化内核操作（登录 + 抓取并发会污染单例）
 
+# v2.12.31：Tk 主循环注册 + 抓取消令牌。
+# 冻结根因：WKWebView 回调依赖 Cocoa runloop（NSDefaultRunLoopMode），而
+# Tk mainloop 不泵它；_mac_prepare 里同步 pump 又反过来堵住 Tk —— 两边互相等。
+# 解决：所有主线程等待都走 _pump_events()，交替泵 Cocoa + Tk，UI 始终可点。
+_UI = {"root": None, "pumping": False}
+_TOKEN_LOCK = threading.Lock()
+_CURRENT_TOKEN = {"token": None}
+
+
+class FetchToken:
+    """一次（可能含多次自愈请求的）抓取的取消令牌。"""
+    def __init__(self):
+        self.cancelled = threading.Event()
+
+    def cancel(self):
+        self.cancelled.set()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self.cancelled.is_set()
+
+
+def register_tk_root(root):
+    """Tk 应用启动时注册根窗口；抓取期间用它交替泵事件，保证界面不冻结。"""
+    _UI["root"] = root
+
+
+def cancel_pending():
+    """真取消：中断当前进行中的 webview 抓取（WKWebView stopLoading + 提前返回）。
+
+    与 UI 层 _job_seq 的"丢弃旧结果"配合：这里负责让底层请求真的停下来。
+    """
+    with _TOKEN_LOCK:
+        tok = _CURRENT_TOKEN["token"]
+    if tok is not None:
+        tok.cancel()
+
+
+def _pump_events(sec: float, token=None) -> bool:
+    """主线程：交替泵 Cocoa runloop 与 Tk 事件，返回 False 表示已取消。
+
+    - Cocoa 片：让 WKWebView 导航/JS completion handler 有机会执行；
+    - Tk 片：让按钮点击、进度条、心跳照常响应（修复"抓取时点不动"）；
+    - pumping 守卫：防止 root.update() 重入造成递归布局。
+    """
+    from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop
+    end = time.monotonic() + max(0.0, sec)
+    while True:
+        if token is not None and token.is_cancelled:
+            return False
+        remain = end - time.monotonic()
+        if remain <= 0:
+            return True
+        NSRunLoop.currentRunLoop().runMode_beforeDate_(
+            NSDefaultRunLoopMode,
+            NSDate.dateWithTimeIntervalSinceNow_(min(0.02, remain)))
+        root = _UI.get("root")
+        if root is not None and not _UI["pumping"]:
+            _UI["pumping"] = True
+            try:
+                root.update_idletasks()
+                root.update()
+            except Exception:
+                pass
+            finally:
+                _UI["pumping"] = False
 
 
 def configure_proxy(proxy_url: str):
@@ -162,10 +228,9 @@ def _mac_prepare():
 
                     store.httpCookieStore().setCookie_completionHandler_(cookie, _cb)
                     t0 = time.time()
+                    # v2.12.31：同步等 cookie 时也要泵 Tk，否则这 3 秒界面点不动
                     while not done["ok"] and time.time() - t0 < 3:
-                        NSRunLoop.currentRunLoop().runMode_beforeDate_(
-                            NSDefaultRunLoopMode,
-                            NSDate.dateWithTimeIntervalSinceNow_(0.05))
+                        _pump_events(0.05)
                 except Exception:
                     pass
         except Exception:
@@ -174,42 +239,63 @@ def _mac_prepare():
 
 
 def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
-                      done: threading.Event, on_main: bool):
+                      done: threading.Event, on_main: bool, token=None):
     """主线程：加载 url → 等待完成+沉降 → evaluateJavaScript 取 HTML。
 
-    on_main=True（CLI 场景）：本调用内泵 runloop 直至完成。
-    on_main=False（Tk 应用场景）：异步链，完成时 set done。
+    v2.12.31：主线程分支改为 _pump_events() 交替泵 Cocoa + Tk。
+    旧实现只泵 Cocoa runloop，Tk mainloop 完全停摆 → 抓取期间按钮点不动、
+    app.log 出现"心跳停滞 >8s"。现在等待期间用户仍可点击「取消」。
     """
     from Foundation import NSURL, NSURLRequest
 
-    def pump(sec: float):
-        from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop
-        end = time.time() + sec
-        while time.time() < end:
-            NSRunLoop.currentRunLoop().runMode_beforeDate_(
-                NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
-
     if on_main:
-        from PyObjCTools import AppHelper  # noqa: F401  (确保 Cocoa 事件可用)
-        wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
-        t0 = time.time()
-        while time.time() - t0 < timeout and wv.isLoading():
-            pump(0.2)
-        pump(2.5)  # 沉降：等 Amazon 自身 JS 渲染完
+        try:
+            from PyObjCTools import AppHelper  # noqa: F401
+            wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
+        except Exception as e:
+            box["html"] = ""
+            box["err"] = e
+            done.set()
+            return
+
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout and wv.isLoading():
+            if not _pump_events(0.15, token):
+                try:
+                    wv.stopLoading()
+                except Exception:
+                    pass
+                box["html"] = ""
+                done.set()
+                return
+        # 沉降：等 Amazon 自身 JS 渲染完
+        if not _pump_events(2.0, token):
+            box["html"] = ""
+            done.set()
+            return
         _mac_eval(wv, box, done)
-        pump(3.0)
+        # completion handler 回来前继续交替泵事件，不能"泵固定 3 秒就不管"
+        t1 = time.monotonic()
+        while not done.is_set() and time.monotonic() - t1 < 6.0:
+            if not _pump_events(0.1, token):
+                box["html"] = ""
+                done.set()
+                return
+        if not done.is_set():
+            box["html"] = ""
+        done.set()
         return
 
-    # Tk 应用：主线程异步链
-    from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop  # noqa: F401
-
+    # 兼容旧调用：无 Tk root 时的异步 NSTimer 链（CLI/无注册场景）
     wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
-
     state = {"t0": time.time(), "settled": False}
 
     def poll():
-        # 已在主线程（AppHelper.callLater 的 NSTimer 触发）
         now = time.time()
+        if token is not None and token.is_cancelled:
+            box["html"] = ""
+            done.set()
+            return
         if now - state["t0"] > timeout:
             box["html"] = ""
             done.set()
@@ -219,7 +305,7 @@ def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
             return
         if not state["settled"]:
             state["settled"] = True
-            _mac_call_later(poll, 2.0)  # 沉降 2s 再取
+            _mac_call_later(poll, 2.0)
             return
         _mac_eval(wv, box, done)
 
@@ -261,37 +347,41 @@ def _poll_handler(box: dict, done: threading.Event):
 
 
 def _mac_eval_on_page(wv, url: str, js: str, timeout: float, settle: float,
-                      box: dict, done: threading.Event, on_main: bool):
+                      box: dict, done: threading.Event, on_main: bool, token=None):
     """加载 url（复用单例 cookie 会话）→ 沉降 → 执行 js → 轮询 window.__ss_result。
 
-    约定：被调 JS 自己发起异步请求（fetch/XHR），把最终结果写入
-    window.__ss_result（JSON 字符串）。这里只负责"等结果出现"。
+    v2.12.31：等待同样走 _pump_events()，避免登录/卖家精灵查询期间 Tk 冻结。
     """
     from Foundation import NSURL, NSURLRequest
 
-    def pump(sec: float):
-        from Foundation import NSDate, NSDefaultRunLoopMode, NSRunLoop
-        end = time.time() + sec
-        while time.time() < end:
-            NSRunLoop.currentRunLoop().runMode_beforeDate_(
-                NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(0.05))
-
     if on_main:
         wv.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(url)))
-        t0 = time.time()
-        while time.time() - t0 < timeout and wv.isLoading():
-            pump(0.2)
-        pump(settle)
-        # 触发异步请求
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout and wv.isLoading():
+            if not _pump_events(0.2, token):
+                try:
+                    wv.stopLoading()
+                except Exception:
+                    pass
+                box["out"] = ""
+                done.set()
+                return
+        if not _pump_events(max(0.5, settle), token):
+            box["out"] = ""
+            done.set()
+            return
         wv.evaluateJavaScript_completionHandler_(js, lambda *_: None)
-        t1 = time.time()
-        while time.time() - t1 < timeout:
-            pump(0.4)
+        t1 = time.monotonic()
+        while time.monotonic() - t1 < timeout:
+            if not _pump_events(0.3, token):
+                box["out"] = ""
+                done.set()
+                return
             wv.evaluateJavaScript_completionHandler_(
                 "window.__ss_result || ''", _poll_handler(box, done))
             if done.is_set():
                 break
-            pump(0.2)
+        done.set()
         return
 
     # Tk 应用后台线程：主线程异步链
@@ -299,6 +389,10 @@ def _mac_eval_on_page(wv, url: str, js: str, timeout: float, settle: float,
     state = {"t0": time.time(), "settled": False, "fired": False}
 
     def poll():
+        if token is not None and token.is_cancelled:
+            box["out"] = ""
+            done.set()
+            return
         now = time.time()
         if now - state["t0"] > timeout + 10:
             box["out"] = ""
@@ -329,45 +423,66 @@ def _mac_call_later(fn, delay: float):
     AppHelper.callLater(delay, fn)
 
 
-def _mac_fetch(url: str, timeout: float = 45.0) -> str:
+def _mac_fetch(url: str, timeout: float = 45.0, token=None) -> str:
     """macOS：主线程直取；工作线程派发主线程后等待。失败返回空串。"""
     with _WK_LOCK:
-        return _mac_fetch_locked(url, timeout)
+        return _mac_fetch_locked(url, timeout, token)
 
 
-def _mac_fetch_locked(url: str, timeout: float = 45.0) -> str:
+def _dispatch_to_main(fn):
+    """把 fn 派发到主线程。
+
+    优先 root.after(0, ...)：Tk mainloop 一定会执行，不依赖 Cocoa runloop 当前模式；
+    没注册 root（CLI）时才用 AppHelper.callAfter。
+    """
+    root = _UI.get("root")
+    if root is not None:
+        try:
+            root.after(0, fn)
+            return
+        except Exception:
+            pass
+    from PyObjCTools import AppHelper
+    AppHelper.callAfter(fn)
+
+
+def _mac_fetch_locked(url: str, timeout: float = 45.0, token=None) -> str:
     if threading.current_thread() is threading.main_thread():
         box: dict = {}
         done = threading.Event()
         try:
             wv = _mac_prepare()
-            _mac_load_and_get(wv, url, timeout, box, done, on_main=True)
+            _mac_load_and_get(wv, url, timeout, box, done, on_main=True, token=token)
             return box.get("html", "")
         except Exception:
             return ""
-    # Tk 应用后台线程 → 派发主线程
-    from PyObjCTools import AppHelper
+    # Tk 应用后台线程 → 主线程同步跑完整抓取（内部交替泵 Tk，UI 不冻结）
     box: dict = {}
     done = threading.Event()
 
     def start():
         try:
             wv = _mac_prepare()
-            _mac_load_and_get(wv, url, timeout, box, done, on_main=False)
+            _mac_load_and_get(wv, url, timeout, box, done, on_main=True, token=token)
         except Exception as e:
             box["html"] = ""
             box["err"] = e
             done.set()
 
-    AppHelper.callAfter(start)
-    if not done.wait(timeout + 15):
-        return ""
+    _dispatch_to_main(start)
+    deadline = time.monotonic() + timeout + 15
+    while not done.is_set():
+        if time.monotonic() > deadline:
+            return ""
+        if token is not None and token.is_cancelled:
+            return ""
+        done.wait(0.2)  # 分片等待：取消能立刻生效
     return box.get("html", "") if isinstance(box.get("html"), str) else ""
 
 
 # -------------------------------------------------------------- Windows ----
 
-def _win_fetch(url: str, timeout: float = 45.0) -> str:
+def _win_fetch(url: str, timeout: float = 45.0, token=None) -> str:
     """Windows：pywebview + Edge WebView2 隐藏窗口加载。失败返回空串。"""
     try:
         import webview
@@ -384,6 +499,8 @@ def _win_fetch(url: str, timeout: float = 45.0) -> str:
             def grab():
                 try:
                     time.sleep(2.0)  # 沉降
+                    if token is not None and token.is_cancelled:
+                        return
                     box["html"] = w.evaluate_js(
                         "document.documentElement.outerHTML") or ""
                 finally:
@@ -410,12 +527,21 @@ def webview_fetch(url: str, timeout: float = 45.0) -> str:
     """用真实浏览器内核加载页面，返回最终 HTML；失败返回空串（调用方自行回退）。
 
     空壳加载失败（网络瞬断）时像人一样刷新一次，仅此一次，不做循环。
+    v2.12.31：注册本次抓取 token，UI 的 cancel_pending() 可真中断底层请求。
     """
-    html = _do_fetch(url, timeout)
-    if is_transient_load_error(html):
-        time.sleep(2.0)
-        html = _do_fetch(url, timeout)
-    return html
+    tok = FetchToken()
+    with _TOKEN_LOCK:
+        _CURRENT_TOKEN["token"] = tok
+    try:
+        html = _do_fetch(url, timeout, tok)
+        if is_transient_load_error(html) and not tok.is_cancelled:
+            time.sleep(1.5)
+            html = _do_fetch(url, timeout, tok)
+        return html
+    finally:
+        with _TOKEN_LOCK:
+            if _CURRENT_TOKEN["token"] is tok:
+                _CURRENT_TOKEN["token"] = None
 
 
 def webview_eval_on(url: str, js: str, timeout: float = 30.0,
@@ -426,43 +552,56 @@ def webview_eval_on(url: str, js: str, timeout: float = 30.0,
     用途：卖家精灵等"登录态才给数据"的接口 —— 页面上下文里的
     fetch(..., credentials:'include') 自动带 cookie，等价于真人在网页上点查询。
     """
-    if sys.platform == "darwin":
-        with _WK_LOCK:
-            return _mac_eval_on_locked(url, js, timeout, settle)
-    if sys.platform == "win32":
-        return _win_eval_on(url, js, timeout, settle)
-    return ""
+    tok = FetchToken()
+    with _TOKEN_LOCK:
+        _CURRENT_TOKEN["token"] = tok
+    try:
+        if sys.platform == "darwin":
+            with _WK_LOCK:
+                return _mac_eval_on_locked(url, js, timeout, settle, tok)
+        if sys.platform == "win32":
+            return _win_eval_on(url, js, timeout, settle, tok)
+        return ""
+    finally:
+        with _TOKEN_LOCK:
+            if _CURRENT_TOKEN["token"] is tok:
+                _CURRENT_TOKEN["token"] = None
 
 
-def _mac_eval_on_locked(url: str, js: str, timeout: float, settle: float) -> str:
+def _mac_eval_on_locked(url: str, js: str, timeout: float, settle: float,
+                        token=None) -> str:
     box: dict = {}
     done = threading.Event()
     try:
         if threading.current_thread() is threading.main_thread():
             wv = _mac_prepare()
             _mac_eval_on_page(wv, url, js, timeout, settle, box, done,
-                              on_main=True)
+                              on_main=True, token=token)
         else:
-            from PyObjCTools import AppHelper
-
             def start():
                 try:
                     wv = _mac_prepare()
                     _mac_eval_on_page(wv, url, js, timeout, settle, box,
-                                      done, on_main=False)
+                                      done, on_main=True, token=token)
                 except Exception as e:
                     box["out"] = ""
                     box["err"] = e
                     done.set()
 
-            AppHelper.callAfter(start)
-            done.wait(timeout + 20)
+            _dispatch_to_main(start)
+            deadline = time.monotonic() + timeout + 20
+            while not done.is_set():
+                if time.monotonic() > deadline or (token is not None
+                                                   and token.is_cancelled):
+                    break
+                done.wait(0.2)
         return box.get("out", "") if isinstance(box.get("out"), str) else ""
     except Exception:
         return ""
 
 
-def _win_eval_on(url: str, js: str, timeout: float, settle: float) -> str:
+def _win_eval_on(url: str, js: str, timeout: float, settle: float,
+                 token=None) -> str:
     """Windows：pywebview 窗口加载页面后执行 js，轮询 __ss_result。"""
     try:
         import webview
@@ -482,6 +621,8 @@ def _win_eval_on(url: str, js: str, timeout: float, settle: float) -> str:
                     w.evaluate_js(js)
                     t0 = time.time()
                     while time.time() - t0 < timeout:
+                        if token is not None and token.is_cancelled:
+                            break
                         out = w.evaluate_js("window.__ss_result || ''")
                         if out:
                             box["out"] = str(out)
@@ -507,9 +648,9 @@ def _win_eval_on(url: str, js: str, timeout: float, settle: float) -> str:
     return box.get("out", "") if isinstance(box.get("out"), str) else ""
 
 
-def _do_fetch(url: str, timeout: float) -> str:
+def _do_fetch(url: str, timeout: float, token=None) -> str:
     if sys.platform == "darwin":
-        return _mac_fetch(url, timeout)
+        return _mac_fetch(url, timeout, token)
     if sys.platform == "win32":
-        return _win_fetch(url, timeout)
+        return _win_fetch(url, timeout, token)
     return ""
