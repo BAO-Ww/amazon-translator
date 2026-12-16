@@ -466,6 +466,8 @@ def _extract_title(soup) -> str:
     # （"完整标题 : 品类 : Amazon.com"），参与"取最长"竞争。
     if soup.title:
         raw = soup.title.get_text(strip=True)
+        # v2.12.37：<title> 尾巴有 "– Amazon.com"（短横线分隔）变体，一并剥离
+        raw = re.sub(r"\s*[–—-]\s*Amazon\.com\s*$", "", raw, flags=re.I)
         seg = re.split(r"\s+:\s+", raw)[0].strip()
         low = seg.lower()
         if len(seg) >= 15 and "not found" not in low and "error" not in low \
@@ -500,7 +502,7 @@ _INFO_MAX_CHARS = 2600
 
 _DIMS_TEXT_RE = re.compile(
     r'(\d+(?:\.\d+)?)\s*(?:x|×)\s*(\d+(?:\.\d+)?)\s*(?:x|×)\s*(\d+(?:\.\d+)?)'
-    r'\s*(英寸|inches|in\b|centimeters|cm\b|毫米|mm\b)',
+    r'\s*(英寸|inches|in\b|centimeters|cm\b|毫米|mm\b|inch|″|"|\'\')',
     re.I)
 
 
@@ -527,8 +529,11 @@ def _extract_dimensions(soup, html: str = "") -> str:
     没有真实三围就返回空串 —— 不显示比显示错的好。
     """
     def _valid(key: str, val: str) -> bool:
-        k = (key or "").strip()
-        v = (val or "").strip()
+        # v2.12.37：剥离亚马逊键值里混入的方向标记（‎ ‏），否则正则匹配不上
+        key = (key or "").replace("\u200e", "").replace("\u200f", " ")
+        val = (val or "").replace("\u200e", "").replace("\u200f", " ")
+        k = key.strip()
+        v = val.strip()
         if not v or _DIMS_EXCLUDE_RE.match(k):
             return False
         if not _DIMS_KEYS_RE.search(k) and not _DIMS_TEXT_RE.search(v):
@@ -556,11 +561,18 @@ def _extract_dimensions(soup, html: str = "") -> str:
     try:
         for li in soup.select("#detailBullets_feature_div li"):
             txt = li.get_text(" ", strip=True)
+            txt = txt.replace("\u200e", "").replace("\u200f", " ")
             m = re.search(r"^(.+?)\s*[:：]\s*(.+)$", txt)
             if m and _valid(m.group(1), m.group(2)):
                 return m.group(2).strip()
+            # v2.12.37：无冒号变体（"Item Dimensions LxWxH 3.5 x 2.2 x 1.1 in"）
+            if "dimension" in txt.lower() or "尺寸" in txt:
+                m2 = _DIMS_TEXT_RE.search(txt)
+                if m2:
+                    return m2.group(0).strip()
         for div in soup.select('[class*="detailBullets"], [id*="productDetails"]'):
             txt = div.get_text(" ", strip=True)
+            txt = txt.replace("\u200e", "").replace("\u200f", " ")
             if len(txt) < 400:
                 m = _DIMS_TEXT_RE.search(txt)
                 if m:

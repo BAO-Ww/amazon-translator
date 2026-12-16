@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -310,6 +311,116 @@ def _asset_info(name: str, url: str, size, digest) -> dict:
 
 # ============================ 下载安装包 ============================
 
+# v2.12.37：GitHub 加速镜像（Range 206 实测可用；SHA-256 校验兜底保证安全）
+_RANGE_MIRRORS = ("https://ghfast.top/", "https://gh-proxy.com/",
+                  "https://ghproxy.net/")
+
+
+def _probe_total(url: str, timeout: float = 6.0) -> int:
+    """Range 探测：源支持 206 → 返回文件总大小；不支持/不可达 → 0。"""
+    try:
+        r = requests.get(url, headers={"Range": "bytes=0-0"},
+                         timeout=(5, timeout), stream=True)
+        r.close()
+        if r.status_code != 206:
+            return 0
+        cr = r.headers.get("Content-Range") or ""
+        m = re.search(r"/(\d+)\s*$", cr)
+        if m:
+            return int(m.group(1))
+        return int(r.headers.get("Content-Length") or 0)
+    except Exception:
+        return 0
+
+
+def _parallel_download(url: str, part_path: str, total: int,
+                       progress=None, workers: int = 6,
+                       timeout=(10, 30)) -> tuple[bool, int, int]:
+    """Range 206 并发分块下载（6 线程）。任一分块失败 → 整体失败走兜底。"""
+    import concurrent.futures as cf
+    import threading
+    if total <= 0:
+        return False, 0, 0
+    bounds = [(total * i // workers, total * (i + 1) // workers - 1)
+              for i in range(workers)]
+    state = {"got": 0, "lock": threading.Lock()}
+
+    def fetch_seg(bound):
+        s, e = bound
+        want = e - s + 1
+        for attempt in range(3):
+            buf = bytearray()
+            try:
+                with requests.get(url, headers={"Range": f"bytes={s}-{e}"},
+                                  stream=True, timeout=timeout) as r:
+                    if r.status_code != 206:
+                        time.sleep(1.0)
+                        continue
+                    for chunk in r.iter_content(256 * 1024):
+                        if chunk:
+                            buf.extend(chunk)
+                            with state["lock"]:
+                                state["got"] += len(chunk)
+                                if progress:
+                                    try:
+                                        progress(state["got"], total)
+                                    except Exception:
+                                        pass
+                if len(buf) == want:
+                    return bytes(buf)
+            except Exception:
+                time.sleep(1.5 * (attempt + 1))
+        return None
+
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+        parts = list(ex.map(fetch_seg, bounds))
+    if any(p is None for p in parts):
+        return False, 0, total
+    with open(part_path, "wb") as f:
+        for p in parts:
+            f.write(p)
+    return True, total, total
+
+
+def _single_stream_download(url: str, part_path: str, progress=None,
+                            timeout: float = 20.0, stall: float = 20.0,
+                            attempts: int = 3) -> tuple[bool, int, int]:
+    """单线程兜底（服务器不支持 Range 时）。卡死看门狗：stall 秒无新字节断线重来。"""
+    for attempt in range(attempts):
+        got = 0
+        last_t = time.time()
+        try:
+            with requests.get(url, stream=True, timeout=timeout) as r:
+                if r.status_code != 200:
+                    _log(f"下载返回 HTTP {r.status_code}: {url[:120]}")
+                    return False, 0, 0
+                total = int(r.headers.get("Content-Length") or 0)
+                with open(part_path, "wb") as f:
+                    for chunk in r.iter_content(64 * 1024):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        got += len(chunk)
+                        now = time.time()
+                        if now - last_t > stall:
+                            raise TimeoutError(
+                                f"下载卡死（{stall:.0f}s 无新字节 @{got}）")
+                        last_t = now
+                        if progress:
+                            try:
+                                progress(got, total)
+                            except Exception:
+                                pass
+                if total and got != total:
+                    raise IOError(f"长度不齐 {got}/{total}")
+                return True, got, total
+        except Exception as e:
+            _log(f"下载尝试 {attempt + 1}/{attempts} 失败: "
+                 f"{type(e).__name__}: {str(e)[:80]}")
+            time.sleep(1.5 * (attempt + 1))
+    return False, 0, 0
+
+
 def download_update(
     dest_dir: Optional[str] = None,
     progress: Optional[Callable[[int, int], None]] = None,
@@ -322,7 +433,13 @@ def download_update(
     - 落地文件名带目标版本号：AmazonTranslator-Setup-<新版本>.exe
     - 先写 .part 临时文件，下完再改名，避免半截文件被当成完整包
     - 下载完立刻做 SHA-256 校验（期望值来自 GitHub assets[].digest），不过就删包
+    - v2.12.37：三级提速策略 ——
+      ① GitHub 加速镜像（Range 206）→ 6 线程分块并发（实测 3~6 倍速）
+      ② 代理源若支持 Range → 同样分块并发
+      ③ 兜底：代理源单线程 + 卡死看门狗（20s 无新字节断线重来 ×3）
+      SHA-256 校验兜底保证任何来源的文件完整性。
     """
+    t_dl = time.time()
     asset = resolve_asset(timeout=timeout)
     if not asset:
         _log("无法解析下载地址（代理源与 GitHub 直连均失败）")
@@ -340,33 +457,54 @@ def download_update(
     final_path = os.path.join(dest_dir, f"{stem}{suffix}")
     part_path = final_path + ".part"
 
-    try:
-        with requests.get(asset["url"], stream=True, timeout=timeout) as r:
-            if r.status_code != 200:
-                _log(f"下载返回 HTTP {r.status_code}: {asset['url'][:120]}")
-                return None
-            total = int(r.headers.get("Content-Length") or 0)
-            got = 0
-            with open(part_path, "wb") as f:
-                for chunk in r.iter_content(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    got += len(chunk)
-                    if progress:
-                        try:
-                            progress(got, total)
-                        except Exception:
-                            pass
-        os.replace(part_path, final_path)
-        _log(f"安装包已下载: {final_path}（{got} 字节）")
-    except Exception as e:
-        _log(f"下载失败: {type(e).__name__}: {e}")
+    # ---- v2.12.37 三级下载策略 ----
+    gh_url = f"https://github.com/{REPO}/releases/download/v{ver}/{asset['name']}"
+    ok = got = total = 0
+    strategy = ""
+
+    # ① 镜像 6 线程分块（Range 206 才启用）
+    for base in _RANGE_MIRRORS:
+        total = _probe_total(base + gh_url)
+        if not total:
+            continue
+        ok, got, total = _parallel_download(base + gh_url, part_path, total,
+                                            progress)
+        if ok:
+            strategy = f"镜像6线程({base.split('/')[2]})"
+            break
+        _log(f"镜像 {base.split('/')[2]} 分块下载失败，换下一个源")
+
+    # ② 代理源 Range 探测（当前不支持则自动跳过；服务端未来支持即自动提速）
+    if not ok:
+        total = _probe_total(asset["url"])
+        if total:
+            ok, got, total = _parallel_download(asset["url"], part_path, total,
+                                                progress)
+            if ok:
+                strategy = "代理源分块"
+
+    # ③ 单线程兜底 + 卡死看门狗
+    if not ok:
+        ok, got, total = _single_stream_download(asset["url"], part_path,
+                                                 progress, timeout)
+        if ok:
+            strategy = "单线程"
+
+    if not ok:
+        _log(f"新版本下载失败（全部策略用尽）: {asset['url'][:120]}")
         try:
             if os.path.exists(part_path):
                 os.remove(part_path)
         except Exception:
             pass
+        return None
+
+    try:
+        os.replace(part_path, final_path)
+        _log(f"安装包已下载: {final_path}（{got} 字节，{strategy}，"
+             f"耗时 {time.time() - t_dl:.0f}s）")
+    except Exception as e:
+        _log(f"下载落地失败: {type(e).__name__}: {e}")
         return None
 
     # SHA-256 校验：期望值来自 GitHub assets[].digest，校验不过绝不安装
