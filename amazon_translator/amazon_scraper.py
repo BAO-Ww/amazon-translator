@@ -207,12 +207,87 @@ def _pick_asin_from_search(search_html: str, slug_words: str) -> str:
     return best if best_score >= need else ""
 
 
+def _synthetic_card_html(search_html: str, asin: str) -> str:
+    """v2.12.35：dp 页被拦时，直接从搜索结果卡合成最小商品页 HTML。
+
+    直连模式下 dp 页稳定被拦，旧自愈要再开一次 dp 页（第三次请求，
+    又慢又可能再被拦）。搜索结果卡本身就带完整标题、高清图和价格——
+    抠出来合成一个最小商品页，交给现有 _extract_title/_extract_image/
+    _extract_price 解析，省掉第三页请求。
+    """
+    if not search_html or not asin:
+        return ""
+    import html as _html
+    for m in re.finditer(r'data-asin="' + re.escape(asin) + r'"', search_html):
+        seg = search_html[m.end():m.end() + 8000]
+        # 标题：搜索卡的 h2（通常是完整标题）
+        title = ""
+        mt = re.search(r"<h2[^>]*>(.*?)</h2>", seg, re.S)
+        if mt:
+            title = re.sub(r"<[^>]+>", " ", mt.group(1))
+            title = _html.unescape(re.sub(r"\s+", " ", title)).strip()
+        if not title:
+            continue
+        # 图片：data-old-hires 最高清 → dynamic-image 第一键 → 普通 src
+        img = ""
+        mi = (re.search(r'data-old-hires="([^"]+)"', seg)
+              or re.search(r'data-a-dynamic-image="[^"]*?(https://[^&"]+)', seg)
+              or re.search(r'src="(https://m\.media-amazon\.com/images/I/[^"]+)"', seg))
+        if mi:
+            img = _html.unescape(mi.group(1)).split()[0]
+        # 价格：卡内第一个 a-price 的 a-offscreen（可能是本地币种，
+        # 交给 _extract_price 的币种过滤把关）
+        price = ""
+        mp = re.search(r'class="a-price".{0,300}?class="a-offscreen">\s*([^<]+?)\s*<',
+                       seg, re.S)
+        if mp:
+            price = _html.unescape(mp.group(1)).strip()
+        esc = lambda s: _html.escape(s, quote=True)
+        parts = ["<html><head><title>", esc(title), " : Amazon.com</title>",
+                 '<meta property="og:title" content="', esc(title), '">',
+                 '<meta property="og:image" content="', esc(img), '">',
+                 '</head><body><span id="productTitle">', esc(title), "</span>"]
+        if img:
+            parts += ['<img id="landingImage" src="', esc(img), '">']
+        if price:
+            parts += ['<span class="a-price"><span class="a-offscreen">',
+                      esc(price), "</span></span>"]
+        parts.append("</body></html>")
+        return "".join(parts)
+    return ""
+
+
+# v2.12.35：会话预热标记（每进程只暖一次；Cookie 持久化到磁盘，跨启动仍有效）
+_WARM_FLAG = {"done": False}
+
+
+def _warm_up_session(timeout: float) -> None:
+    """模拟真人"先逛首页再进商品页"：被拦后访问一次亚马逊首页领会话 Cookie。
+
+    抓取内核用持久化 Cookie 存储（WKWebsiteDataStore.defaultDataStore），
+    但干净会话直奔 dp 页容易被风控甩拦截页。先逛首页让亚马逊下发正常
+    会话 Cookie（session-id 等），随后 dp 重试的拦截率明显下降；Cookie
+    落盘持久化，之后每次抓取都带着，越用越像"熟客"。
+    """
+    if _WARM_FLAG["done"]:
+        return
+    _WARM_FLAG["done"] = True
+    try:
+        h = webview_fetch("https://www.amazon.com/", min(8.0, max(5.0, timeout)))
+        if h:
+            print("[抓取] 会话预热完成：首页 Cookie 已入持久存储", flush=True)
+    except Exception:
+        pass
+
+
 def _webview_fetch_product_page(url_or_asin: str, timeout: float,
                                 deadline: float | None = None):
     """真实内核抓 dp 页。返回 (html, engine)；引擎失败返回 ("", "")。
 
-    流程：dp 页 → 无效且 URL 带 slug 时搜索自愈 → 用真实 ASIN 再抓 dp。
-    最多 3 个页面请求（1 dp + 1 搜索 + 1 dp），符合"不硬刚"铁律。
+    流程：dp 页 → 被拦则首页预热+重试 dp → 无效且 URL 带 slug 时搜索自愈
+    → 搜索卡直接合成数据（省掉第三页）。
+    v2.12.35：最多 4 个页面请求（dp + 首页预热 + dp 重试 + 搜索页；
+    卡片合成不再开页），且预热每进程只做一次。
     v2.12.33：deadline 总预算——每页实际超时取 min(timeout, 剩余预算)，
     剩余不足 8 秒就不再自愈，杜绝"一次查询跑几分钟"。
     """
@@ -230,6 +305,15 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
     # Amazon 会按中国 IP 强制下发中文页，URL 参数压不住，必须从偏好层解决
     target = f"https://www.amazon.{tld}/dp/{asin}"
     html = webview_fetch(target, min(timeout, max(5.0, _left())))
+    if html and is_bot_or_invalid(html):
+        _FETCH_DIAG["dog"] = True   # v2.12.34：dp 页被拦/404 狗页，记入诊断
+        # v2.12.35：被拦 → 先逛首页领会话 Cookie（假真人预热，每进程一次），
+        # 再带 Cookie 重试 dp——重试成功率显著高于裸重试
+        if _left() >= 12.0:
+            _warm_up_session(min(timeout, max(5.0, _left())))
+            html2 = webview_fetch(target, min(timeout, max(5.0, _left())))
+            if html2 and not is_bot_or_invalid(html2):
+                return html2, "webview"
     if html and not is_bot_or_invalid(html):
         return html, "webview"
 
@@ -247,6 +331,12 @@ def _webview_fetch_product_page(url_or_asin: str, timeout: float,
                 min(timeout, max(5.0, _left())))
             if html and not is_bot_or_invalid(html):
                 return html, "webview"
+            # v2.12.35：第二个 dp 页也被拦 → 直接从搜索卡合成商品数据，
+            # 不再开第三页（省 3~8 秒，且第三页大概率同样被拦）
+            card = _synthetic_card_html(search_html, real_asin)
+            if card:
+                print("[抓取] dp 页再次被拦，改用搜索结果卡直接取数据", flush=True)
+                return card, "webview"
     return "", ""
 
 
@@ -317,6 +407,17 @@ def _extract_title(soup) -> str:
         re.match(r"^Amazon\.com(\s*[\.\-:].*)?$", c, re.I)
         or "spend less" in c.lower())]
 
+    # v2.12.34：<title> 提升为正式候选。精简版页面（直连被拦后自愈拿到的）
+    # og:title/productTitle 都只剩短标题，但 <title> 常保留完整标题
+    # （"完整标题 : 品类 : Amazon.com"），参与"取最长"竞争。
+    if soup.title:
+        raw = soup.title.get_text(strip=True)
+        seg = re.split(r"\s+:\s+", raw)[0].strip()
+        low = seg.lower()
+        if len(seg) >= 15 and "not found" not in low and "error" not in low \
+                and " unavailable" not in low:
+            candidates.append(seg)
+
     title = max(candidates, key=len) if candidates else ""
     if title:
         print(f"[title] len={len(title)} candidates={[len(c) for c in candidates]}",
@@ -326,7 +427,8 @@ def _extract_title(soup) -> str:
         # <title> 格式："完整标题 : 品类 : Amazon.com" —— 取第一个 " : " 分段
         raw = soup.title.string.strip()
         seg = re.split(r"\s+:\s+", raw)[0].strip()
-        if len(seg) >= 10:
+        low = seg.lower()
+        if len(seg) >= 10 and "not found" not in low and "error" not in low:
             title = seg
 
     return title
@@ -895,6 +997,9 @@ _PRODUCT_CACHE_TTL = 2 * 3600          # 2 小时：价格/评分/变体这类�
 _PRODUCT_CACHE_MAX = 200
 _PRODUCT_CACHE_LOCK = threading.Lock()
 
+# v2.12.34：本次抓取诊断——dp 页是否撞上狗页/拦截页（用于提示用户配代理）
+_FETCH_DIAG = {"dog": False}
+
 
 def _product_cache_key(url_or_asin: str, with_reviews: bool) -> str:
     asin = extract_asin(url_or_asin)
@@ -926,6 +1031,7 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
         return max(0.0, deadline - time.monotonic())
 
     key = _product_cache_key(url_or_asin, with_reviews)
+    _FETCH_DIAG["dog"] = False
     with _PRODUCT_CACHE_LOCK:
         hit = _PRODUCT_CACHE.get(key)
     if hit and time.time() - hit[0] < _PRODUCT_CACHE_TTL:

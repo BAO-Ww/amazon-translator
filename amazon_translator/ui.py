@@ -1847,7 +1847,7 @@ class App:
             ok = False
             if not data:
                 try:
-                    r = self._image_http_get(url)
+                    r = self._image_http_get(url, timeout=10)
                     if r.status_code == 200 and r.content:
                         data = r.content
                         self._remember_image_bytes(url, data)
@@ -2728,7 +2728,8 @@ class App:
                                        image_url=str(img_url or ""),
                                        dimensions=str(dims or ""), price=str(price or ""),
                                        extras=extras)
-            self._flash_status(f"完成 · {engine}")
+            msg = f"完成 · {engine}"
+            self._flash_status(msg)
         elif kind == "done_fetch":
             # data 是解包后的 (title, pinfo, img_url, dims, price) —— 取字符串本身，别把元组塞进 Text
             title = str(data[0]) if data else ""
