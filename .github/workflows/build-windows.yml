@@ -92,6 +92,8 @@ jobs:
             --hidden-import=charset_normalizer \
             --hidden-import=bs4 \
             --hidden-import=lxml \
+            --hidden-import=webview \
+            --hidden-import=amazon_translator.login_helper \
             main.py
 
       - name: Rename exe for release

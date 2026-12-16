@@ -19,6 +19,7 @@
     工作线程用 Event 等结果，不阻塞 UI。
 """
 from __future__ import annotations
+import json
 import re
 import sys
 import time
@@ -527,13 +528,11 @@ def _dispatch_to_main(fn):
 
 
 def _mac_fetch_locked(url: str, timeout: float = 45.0, token=None) -> str:
-    # v2.12.40：每次抓取前检查登录 Cookie 文件有没有更新（登录完成后
-    # 无需重启软件，下次抓取自动带上登录态）
-    try:
-        from WebKit import WKWebsiteDataStore
-        _inject_saved_login_cookies(WKWebsiteDataStore.defaultDataStore())
-    except Exception:
-        pass
+    # v2.12.41 修复闪退：此处原先在后台线程直接调用
+    # WKWebsiteDataStore.defaultDataStore() —— WebKit 初始化只能在主线程，
+    # 后台线程首次触发会 EXC_BREAKPOINT(SIGKILL) 崩溃（try/except 拦不住）。
+    # 登录 Cookie 注入已由主线程的 _mac_prepare()（第 254 行）负责，
+    # 且 _inject_saved_login_cookies 内部按 mtime 增量判断，重复调用无害。
     if threading.current_thread() is threading.main_thread():
         box: dict = {}
         done = threading.Event()

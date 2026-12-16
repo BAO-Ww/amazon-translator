@@ -92,6 +92,8 @@ jobs:
             --hidden-import=charset_normalizer \
             --hidden-import=bs4 \
             --hidden-import=lxml \
+            --hidden-import=webview \
+            --hidden-import=amazon_translator.login_helper \
             main.py
 
       # ad-hoc 签名：Apple Silicon 上无签名 app 直接"已损坏"，签了至少能右键-打开

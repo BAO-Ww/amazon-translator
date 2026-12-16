@@ -1357,10 +1357,19 @@ class App:
         try:
             import subprocess
             import sys as _sys
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            # v2.12.41：冻结 exe 不是 python，`-m 包.模块` 子进程方式失效。
+            # 改为复用同一个 exe + --login-helper 标志（见 main.py 分支）。
+            # 源码运行时 sys.argv[0] 是 main.py，需用 python 解释器 + 脚本路径；
+            # 冻结运行时 sys.executable 就是 exe 本身，直接带标志即可。
+            if getattr(_sys, "frozen", False):
+                cmd = [_sys.executable, "--login-helper"]
+            else:
+                cmd = [_sys.executable, os.path.join(
+                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "main.py"), "--login-helper"]
             subprocess.Popen(
-                [_sys.executable, "-m", "amazon_translator.login_helper"],
-                cwd=root,
+                cmd,
+                cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
