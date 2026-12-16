@@ -25,7 +25,7 @@ from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
 from .webview_fetcher import (
     configure_proxy, register_tk_root, cancel_pending,
 )
-from .llm import LLMClient
+from .llm import LLMClient, DEFAULT_MODEL
 from . import config as app_config
 from . import __version__
 from .updater import (
@@ -951,7 +951,9 @@ class App:
         key = app_config.get_api_key()
         if key:
             try:
-                self.llm_client = LLMClient(key)
+                # v2.12.32：主力模型可在设置里选（默认 FlashX 极速档）
+                model = app_config.get_llm_model() or DEFAULT_MODEL
+                self.llm_client = LLMClient(key, model=model)
             except Exception:
                 self.llm_client = None
 
@@ -1188,7 +1190,7 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title("设置")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("560x540")
+        dlg.geometry("560x620")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
@@ -1197,6 +1199,15 @@ class App:
 
         card = _card(dlg, bd=1, padx=20, pady=20)
         card.pack(fill="both", expand=True, padx=14, pady=14)
+
+        # ---- AI 模型（主力模型选择，选中即生效） ----
+        model_row = tk.Frame(card, bg=C_CARD)
+        model_row.pack(fill="x")
+        tk.Label(model_row, text="AI 模型", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(side="left", padx=(0, 12))
+        self._model_row = model_row
+        self._model_pills = {}
+        self._build_model_pills()
 
         # ---- 字体大小（胶囊按钮组，选中态高亮，即时生效） ----
         fs_row = tk.Frame(card, bg=C_CARD)
@@ -1330,6 +1341,45 @@ class App:
             self._job_q.put(("settings_hint", (ok, msg)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    # v2.12.32：可选主力模型（都走智谱同一个 key，无需换账号）
+    _LLM_MODELS = [
+        ("glm-4-flashx-250414", "FlashX 极速"),
+        ("glm-4.7-flash", "4.7 免费"),
+        ("glm-4-flash-250414", "4.0 免费稳"),
+    ]
+
+    def _build_model_pills(self):
+        """渲染 AI 模型胶囊组：选中的蓝底白字。"""
+        for w in self._model_row.winfo_children()[1:]:  # 跳过"AI 模型"label
+            w.destroy()
+        cur = app_config.get_llm_model() or DEFAULT_MODEL
+        for model_id, label in self._LLM_MODELS:
+            selected = (model_id == cur)
+            p = Pill(
+                self._model_row, label,
+                C_BRAND if selected else C_BORDER,
+                "#ffffff" if selected else C_TEXT,
+                _FONTS.f["sub"],
+                on_click=lambda mid=model_id: self._pick_llm_model(mid),
+                padx=10, pady=4,
+            )
+            p.widget.pack(side="left", padx=(0, 6))
+            self._model_pills[model_id] = p
+
+    def _pick_llm_model(self, model_id: str):
+        """切换主力模型：写配置 + 立即重建客户端（不重启）。"""
+        app_config.set_llm_model(model_id)
+        key = app_config.get_api_key()
+        try:
+            self.llm_client = LLMClient(key, model=model_id) if key else None
+        except Exception:
+            self.llm_client = None
+        self._refresh_api_status()
+        self._build_model_pills()
+        self._settings_hint.configure(
+            text=f"已切换主力模型：{model_id}（立即生效；限流/超时会自动降级备用模型）",
+            fg=C_SUCCESS)
 
     def _build_scale_pills(self):
         """渲染字号胶囊组：选中的蓝底白字，未选中白底灰字。"""
@@ -2387,12 +2437,23 @@ class App:
                         title, pinfo, img_url, dims, price = payload, "", "", "", ""
                         asin, extras = "", {}
                     # 纯标题没有首图：按标题搜一次 Amazon 取主图（铁律：单请求，被拦即放弃）
-                    if not img_url and title:
+                    # v2.12.32：与 LLM 翻译并行执行——图片走 webview 内核要好几秒，
+                    # 串行时白白叠加在翻译耗时上；并行后整体取两者较慢者
+                    img_thread = None
+
+                    def _fetch_img():
+                        nonlocal img_url
                         try:
                             img_url = fetch_image_by_title(title)
                         except Exception:
                             img_url = ""
+
+                    if not img_url and title:
+                        img_thread = threading.Thread(target=_fetch_img, daemon=True)
+                        img_thread.start()
                     result, kws, kw_zh, und, engine = self._do_translate(title, pinfo)
+                    if img_thread is not None:
+                        img_thread.join(timeout=25)  # 翻译完等图片收尾（一般早已完成）
                     # 大模型偶尔漏掉整档（如主宽词为空）：用离线同档词回填，避免空卡
                     try:
                         if isinstance(kws, dict):

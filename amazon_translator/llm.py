@@ -31,9 +31,12 @@ import threading
 import requests
 
 DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
-DEFAULT_MODEL = "glm-4.7-flash"
-# 4.7-Flash 高峰期常返 HTTP 429/1305（容量限流）。同 key 的老 4-Flash
-# 永久免费且基本不限流，作为自动降级备胎（精准度略低，但好过离线词典）。
+# v2.12.32：主力换 GLM-4-FlashX（¥0.1/百万 tokens，极速、并发有保障）。
+# 4.7-Flash 虽免费但高峰期常返 HTTP 429/1305（容量限流）+ 读超时，是"翻译很忙"的主因；
+# FlashX 单次约 ¥0.0003，一年成本一杯奶茶，换来的限流/超时消失。
+# 兜底仍是同 key 的 4-Flash（永久免费、基本不限流）。
+DEFAULT_MODEL = "glm-4-flashx-250414"
+# 容量限流 / 超时 / 模型不可用时的自动降级备胎（精准度略低，但好过离线词典）。
 FALLBACK_MODEL = "glm-4-flash-250414"
 
 _SYSTEM = (
@@ -253,7 +256,7 @@ class LLMClient:
         api_key: str,
         base_url: str = DEFAULT_BASE_URL,
         model: str = DEFAULT_MODEL,
-        timeout: float = 25.0,
+        timeout: float = 15.0,
     ):
         if not api_key:
             raise LLMError("API key 为空")
@@ -293,10 +296,15 @@ class LLMClient:
                 break
             except LLMError as e:
                 last_err = e
-                # 4.7-Flash 容量限流 → 自动降级到老 4-Flash（同 key，不限流）
-                if "容量限流" in str(e) and self.model != FALLBACK_MODEL:
+                msg = str(e)
+                low = msg.lower()
+                # v2.12.32：限流 / 超时 / 模型不可用 → 立即降级备用模型（同 key）。
+                # 超时不再傻等第二次主模型尝试（原来 25s×2 白等 50 秒才落兜底）
+                if (("容量限流" in msg) or ("timed out" in low)
+                        or ("timeout" in low) or ("不存在" in msg)) \
+                        and self.model != FALLBACK_MODEL:
                     try:
-                        _log(f"{self.model} 容量限流，自动降级到 {FALLBACK_MODEL}")
+                        _log(f"{self.model} 触发降级（{msg[:80]}），自动改用 {FALLBACK_MODEL}")
                         content = self._chat(title, model=FALLBACK_MODEL,
                                              product_info=product_info)
                         last_err = None

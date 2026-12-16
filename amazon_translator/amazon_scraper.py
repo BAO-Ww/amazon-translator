@@ -15,6 +15,7 @@ import os
 import re
 import time
 import json
+import threading
 import requests
 from bs4 import BeautifulSoup
 
@@ -868,6 +869,21 @@ def fetch_reviews(asin: str, timeout: float = 30.0) -> dict:
     return {"reviews": [], "negative": [], "positive": []}
 
 
+# v2.12.32：同商品结果缓存（内存级，TTL 2 小时）。
+# LLM 缓存只覆盖翻译；页面抓取（webview 内核 + 可能的自愈搜索）才是耗时大头，
+# 同一 ASIN/链接第二次查询直接命中缓存秒出，不再重抓。
+_PRODUCT_CACHE: dict[str, tuple[float, tuple, dict]] = {}
+_PRODUCT_CACHE_TTL = 2 * 3600          # 2 小时：价格/评分/变体这类数据保持新鲜
+_PRODUCT_CACHE_MAX = 200
+_PRODUCT_CACHE_LOCK = threading.Lock()
+
+
+def _product_cache_key(url_or_asin: str, with_reviews: bool) -> str:
+    asin = extract_asin(url_or_asin)
+    base = asin or str(url_or_asin or "").strip().lower()
+    return f"{base}::rev={1 if with_reviews else 0}"
+
+
 def fetch_product(url_or_asin: str, timeout: float = 10.0,
                   extras_out: dict | None = None,
                   with_reviews: bool = False) -> tuple[str, str, str, str, str]:
@@ -880,7 +896,18 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
     v2.12.11：新增 price（页面标价）。
     v2.12.22：新增 extras_out（填充 ASIN/重量/组件/变体/评分/评论）与
               with_reviews（是否额外抓评论页）。不传则行为与旧版完全一致。
+    v2.12.32：同商品 2 小时内存缓存——命中直接返回（extras_out 用缓存快照回填）。
     """
+    key = _product_cache_key(url_or_asin, with_reviews)
+    with _PRODUCT_CACHE_LOCK:
+        hit = _PRODUCT_CACHE.get(key)
+    if hit and time.time() - hit[0] < _PRODUCT_CACHE_TTL:
+        _, cached_result, cached_extras = hit
+        if extras_out is not None:
+            extras_out.clear()
+            extras_out.update(dict(cached_extras))
+        return cached_result
+
     html, engine = _get_page_html(url_or_asin, timeout)
     soup = BeautifulSoup(html, "lxml")
     title = _extract_title(soup)
@@ -971,7 +998,14 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
     info = "\n".join(parts)
     if len(info) > _INFO_MAX_CHARS:
         info = info[:_INFO_MAX_CHARS] + "…"
-    return title, info, image_url, dimensions, price
+    result = (title, info, image_url, dimensions, price)
+    with _PRODUCT_CACHE_LOCK:
+        if len(_PRODUCT_CACHE) >= _PRODUCT_CACHE_MAX:
+            for old in sorted(_PRODUCT_CACHE)[:len(_PRODUCT_CACHE) - _PRODUCT_CACHE_MAX + 1]:
+                _PRODUCT_CACHE.pop(old, None)
+        _PRODUCT_CACHE[key] = (time.time(), result,
+                               dict(extras_out) if extras_out is not None else {})
+    return result
 
 
 def fetch_title(url_or_asin: str, timeout: float = 10.0) -> str:

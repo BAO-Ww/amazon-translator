@@ -268,8 +268,8 @@ def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
                 box["html"] = ""
                 done.set()
                 return
-        # 沉降：等 Amazon 自身 JS 渲染完
-        if not _pump_events(2.0, token):
+        # 沉降：等 Amazon 自身 JS 渲染完（v2.12.32：2.0s → 1.2s，实测 1.2s 足够）
+        if not _pump_events(1.2, token):
             box["html"] = ""
             done.set()
             return
@@ -498,7 +498,7 @@ def _win_fetch(url: str, timeout: float = 45.0, token=None) -> str:
 
             def grab():
                 try:
-                    time.sleep(2.0)  # 沉降
+                    time.sleep(1.2)  # 沉降（v2.12.32：2.0 → 1.2s）
                     if token is not None and token.is_cancelled:
                         return
                     box["html"] = w.evaluate_js(

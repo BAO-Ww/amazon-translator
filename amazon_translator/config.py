@@ -88,6 +88,22 @@ def set_api_key(key: str):
     save_config(cfg)
 
 
+def get_llm_model() -> str:
+    """主力大模型名（v2.12.32）。空 = 用 llm.DEFAULT_MODEL（FlashX 极速档）。"""
+    cfg = load_config()
+    return str(cfg.get("llm_model", "") or "").strip()
+
+
+def set_llm_model(model: str):
+    cfg = load_config()
+    model = (model or "").strip()
+    if model:
+        cfg["llm_model"] = model
+    else:
+        cfg.pop("llm_model", None)  # 删除 = 回落默认模型
+    save_config(cfg)
+
+
 def get_update_source() -> str:
     """更新源地址（Cloudflare Worker 等中转服务）。
 
