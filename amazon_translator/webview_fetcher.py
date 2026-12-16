@@ -84,6 +84,10 @@ _UI = {"root": None, "pumping": False}
 _TOKEN_LOCK = threading.Lock()
 _CURRENT_TOKEN = {"token": None}
 
+# v2.12.33：单页加载上限。正常 Amazon 页面 3~8 秒加载完；超过 15 秒还没完
+# 多半是代理断流/网络挂起，继续等只会把一次查询拖到几分钟（用户实测）。
+_PAGE_LOAD_CAP = 15.0
+
 
 class FetchToken:
     """一次（可能含多次自愈请求的）抓取的取消令牌。"""
@@ -268,6 +272,15 @@ def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
                 box["html"] = ""
                 done.set()
                 return
+            # 单页加载上限：超时未完成 → 主动放弃本页（返回空串走重试/自愈）
+            if time.monotonic() - t0 > _PAGE_LOAD_CAP:
+                try:
+                    wv.stopLoading()
+                except Exception:
+                    pass
+                box["html"] = ""
+                done.set()
+                return
         # 沉降：等 Amazon 自身 JS 渲染完（v2.12.32：2.0s → 1.2s，实测 1.2s 足够）
         if not _pump_events(1.2, token):
             box["html"] = ""
@@ -296,7 +309,7 @@ def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
             box["html"] = ""
             done.set()
             return
-        if now - state["t0"] > timeout:
+        if now - state["t0"] > min(timeout, _PAGE_LOAD_CAP):
             box["html"] = ""
             done.set()
             return

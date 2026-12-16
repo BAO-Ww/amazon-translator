@@ -65,6 +65,8 @@ _CHIP_PILL_BG = {
 # 产品理解卡配色（白底）
 C_UND_BG = "#ffffff"; C_UND_ACC = "#2b6fd6"
 C_UND_H = 560  # 产品理解竖列初始高（v2.12.28 上下布局，可拖分隔条调整）
+# v2.12.33：首图固定框（内壁 174×162，卡片约 196×180，对齐用户截图红框）
+UND_IMG_BOX_W, UND_IMG_BOX_H = 174, 162
 
 # ===================== 自绘进度条 =====================
 class _ProgressBar(tk.Frame):
@@ -1342,10 +1344,11 @@ class App:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    # v2.12.32：可选主力模型（都走智谱同一个 key，无需换账号）
+    # v2.12.33：可选主力模型（都走智谱同一个 key，无需换账号）
     _LLM_MODELS = [
-        ("glm-4-flashx-250414", "FlashX 极速"),
+        ("glm-4.7-flashx", "4.7-FlashX 推荐"),
         ("glm-4.7-flash", "4.7 免费"),
+        ("glm-4-flashx-250414", "FlashX 老代"),
         ("glm-4-flash-250414", "4.0 免费稳"),
     ]
 
@@ -1773,39 +1776,46 @@ class App:
             field_row("差评", "\n".join(neg_lines), "#c0392b")
 
         # 首图固定框：不管图片原始多大/什么比例，都等比缩放塞进这个固定框
-        # （框尺寸 = 两行字段高度，约 110×110），框不随图片变化
         # 实测用户截图红框：196px 宽 × 180~195px 高（含卡片 padding）
         # 卡片 padding 10*2 + 描边 1*2 + pady 8*2 = 宽 +22 / 高 +18
         # → 内壁固定 174×162，卡片最终约 196×180，正好等于截图框
-        IMG_BOX_W, IMG_BOX_H = 174, 162
+        # v2.12.33：图片下载移出主线程——原来主线程同步下载原图（代理慢时
+        # 最长 2×15s），14:32:43 的"主循环卡死"就是它干的。现在渲染秒回，
+        # 图先占位"加载中"，后台线程下好后再由 after 回主线程补上。
+        IMG_BOX_W, IMG_BOX_H = UND_IMG_BOX_W, UND_IMG_BOX_H
         self._und_image_ref = None  # 防 GC
         self._und_image_url = (image_url or "").strip()
         self._und_click_after = None
+        self._und_img_gen = getattr(self, "_und_img_gen", 0) + 1
+        img_gen = self._und_img_gen
+        img_card = self._und_mini_card(img_col)
+        img_card.bind("<MouseWheel>", self._und_wheel, add="+")
+        # 固定尺寸容器：撑住框，不随图片长宽塌陷
+        box = tk.Frame(img_card, bg=C_CARD,
+                       width=IMG_BOX_W, height=IMG_BOX_H)
+        box.pack(side="top", anchor="w")
+        box.pack_propagate(False)
         if self._und_image_url:
-            photo = self._load_web_image(self._und_image_url, fit_box=(IMG_BOX_W, IMG_BOX_H))
+            photo = None
+            cached = self._image_cache.get(self._und_image_url)
+            if cached:
+                photo = self._photo_from_bytes(cached, fit_box=(IMG_BOX_W, IMG_BOX_H))
+                if photo:
+                    self._und_image_ref = photo
             if photo:
-                self._und_image_ref = photo
-                img_card = self._und_mini_card(img_col)
-                img_card.bind("<MouseWheel>", self._und_wheel, add="+")
-                # 固定尺寸容器：撑住框，不随图片长宽塌陷
-                box = tk.Frame(img_card, bg=C_CARD,
-                               width=IMG_BOX_W, height=IMG_BOX_H)
-                box.pack(side="top", anchor="w")
-                box.pack_propagate(False)
                 lbl = tk.Label(box, image=photo, bg=C_CARD, cursor="hand2")
-                lbl.place(relx=0.5, rely=0.5, anchor="center")  # 图片居中于固定框
-                lbl.bind("<Button-1>", self._on_und_image_click)
-                lbl.bind("<Double-Button-1>", self._on_und_image_double)
-                lbl.bind("<MouseWheel>", self._und_wheel, add="+")
             else:
-                fail_card = self._und_mini_card(img_col)
-                tk.Label(fail_card, text="首图加载失败\n（点我重试）", bg=C_CARD,
-                         fg=C_SUB, font=_FONTS.f["sub"], cursor="hand2",
-                         width=18).pack(anchor="w")
+                lbl = tk.Label(box, text="首图\n加载中…", bg=C_CARD, fg=C_SUB,
+                               font=_FONTS.f["sub"], cursor="hand2", justify="center")
+            lbl.place(relx=0.5, rely=0.5, anchor="center")
+            lbl.bind("<Button-1>", self._on_und_image_click)
+            lbl.bind("<Double-Button-1>", self._on_und_image_double)
+            lbl.bind("<MouseWheel>", self._und_wheel, add="+")
+            if not photo:
+                self._und_image_async_load(lbl, img_gen)
         else:
-            noimg = self._und_mini_card(img_col)
-            tk.Label(noimg, text="无首图", bg=C_CARD, fg=C_SUB,
-                     font=_FONTS.f["sub"], width=18, height=10).pack(anchor="w")
+            tk.Label(box, text="无首图", bg=C_CARD, fg=C_SUB,
+                     font=_FONTS.f["sub"]).place(relx=0.5, rely=0.5, anchor="center")
 
         # 回到顶部（新一轮结果从图片开始看）
         try:
@@ -1816,6 +1826,52 @@ class App:
         # 理解列高度自适应内容：内容少则收缩消除大片空白，内容多则给足空间。
         # 用 after_idle 延后测量（此时控件已完成布局），上限为窗口可用高度的一半。
         self.root.after_idle(self._fit_und_height)
+
+    def _photo_from_bytes(self, data: bytes, fit_box=None):
+        """图片 bytes → 等比缩放 PhotoImage（主线程调用）。失败返回 None。"""
+        try:
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            if fit_box:
+                im.thumbnail(fit_box, Image.LANCZOS)
+            return ImageTk.PhotoImage(im)
+        except Exception as e:
+            self.log.warning(f"图片解码失败: {e}")
+            return None
+
+    def _und_image_async_load(self, lbl: tk.Label, img_gen: int):
+        """后台线程下载首图，完成后回主线程补进固定框（过期渲染直接丢弃）。"""
+        url = self._und_image_url
+
+        def worker():
+            data = self._image_cache.get(url)
+            ok = False
+            if not data:
+                try:
+                    r = self._image_http_get(url)
+                    if r.status_code == 200 and r.content:
+                        data = r.content
+                        self._remember_image_bytes(url, data)
+                except Exception as e:
+                    self.log.warning(f"首图后台下载失败: {e}")
+            ok = bool(data)
+
+            def apply():
+                # 渲染代号不匹配 = 用户已经换了新查询，旧图作废
+                if img_gen != getattr(self, "_und_img_gen", -1):
+                    return
+                photo = self._photo_from_bytes(data, fit_box=(UND_IMG_BOX_W, UND_IMG_BOX_H)) if data else None
+                if photo:
+                    self._und_image_ref = photo
+                    lbl.configure(image=photo, text="")
+                else:
+                    lbl.configure(text="首图加载失败\n（点我重试）")
+
+            try:
+                self.root.after(0, apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _fit_und_height(self):
         """把理解列分隔条调到刚好包住内容（消除内容下方的空白区）。"""
@@ -2060,35 +2116,64 @@ class App:
         url = getattr(self, "_und_image_url", "")
         if not url:
             return
-        try:
-            data = self._image_cache.get(url)
-            if not data:
-                r = self._image_http_get(url, timeout=20)
-                if r.status_code != 200 or not r.content:
-                    raise RuntimeError("下载失败")
-                data = r.content
-                self._remember_image_bytes(url, data)
-            im = Image.open(io.BytesIO(data)).convert("RGB")
-        except Exception as e:
-            self.log.warning(f"大图下载失败: {e}")
-            self._flash_status("大图加载失败", color="#c0392b")
-            return
+        # v2.12.33：下载移出主线程——先弹"加载中"窗口，图下好后再填
+        data = self._image_cache.get(url)
+        if not data:
+            self._flash_status("大图加载中…", color=C_SUB)
+
         win = tk.Toplevel(self.root)
         win.title("首图大图")
         win.configure(bg="#222222")
-        sw = win.winfo_screenwidth() - 120
-        sh = win.winfo_screenheight() - 120
-        im.thumbnail((sw, sh), Image.LANCZOS)
-        ph = ImageTk.PhotoImage(im)
-        self._und_large_ref = ph  # 防 GC
-        lbl = tk.Label(win, image=ph, bg="#222222", cursor="hand2")
+        lbl = tk.Label(win, text="大图加载中…", bg="#222222", fg="#aaaaaa",
+                       font=_FONTS.f["sub"], width=40, height=12)
         lbl.pack(padx=10, pady=10)
         tk.Label(win, text="点击图片或按 Esc 关闭 · 单击小图 = 复制图片", bg="#222222",
                  fg="#aaaaaa", font=_FONTS.f["sub"]).pack(pady=(0, 8))
         lbl.bind("<Button-1>", lambda e: win.destroy())
         win.bind("<Escape>", lambda e: win.destroy())
         win.transient(self.root)
-        win.grab_set()
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+
+        gen = getattr(self, "_und_img_gen", 0)
+
+        def worker():
+            nonlocal data
+            if not data:
+                try:
+                    r = self._image_http_get(url, timeout=20)
+                    if r.status_code == 200 and r.content:
+                        data = r.content
+                        self._remember_image_bytes(url, data)
+                except Exception as e:
+                    self.log.warning(f"大图下载失败: {e}")
+
+            def apply():
+                if not data:
+                    lbl.configure(text="大图加载失败")
+                    self._flash_status("大图加载失败", color="#c0392b")
+                    return
+                try:
+                    im = Image.open(io.BytesIO(data)).convert("RGB")
+                except Exception as e:
+                    self.log.warning(f"大图解码失败: {e}")
+                    lbl.configure(text="大图加载失败")
+                    return
+                sw = win.winfo_screenwidth() - 120
+                sh = win.winfo_screenheight() - 120
+                im.thumbnail((sw, sh), Image.LANCZOS)
+                ph = ImageTk.PhotoImage(im)
+                self._und_large_ref = ph  # 防 GC
+                lbl.configure(image=ph, text="", width=1, height=1)
+
+            try:
+                self.root.after(0, apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _copy_und_image_url(self):
         url = getattr(self, "_und_image_url", "")
@@ -2099,21 +2184,50 @@ class App:
         self._flash_status("已复制首图链接")
 
     def _copy_und_image(self):
-        """把首图图片本身放进剪贴板（PIL → PNG → 平台粘贴板）。"""
+        """把首图图片本身放进剪贴板。
+
+        v2.12.33：缓存命中就地复制（毫秒级）；缓存未命中改走后台线程下载，
+        下好再回主线程写剪贴板——原来主线程同步下载最长可卡 2×20s。
+        """
         url = getattr(self, "_und_image_url", "")
         if not url:
             self._flash_status("没有可复制的图片", color=C_SUB)
             return
-        try:
-            # v2.12.31：优先复用渲染时缓存的原始 bytes —— 复制不再重新下载，
-            # 这是"图片复制有点慢"的根因（原来每次点击都走代理同步下载原图）
-            data = self._image_cache.get(url)
-            if not data:
+        data = self._image_cache.get(url)
+        if data:
+            self._write_und_image_clipboard(data)
+            return
+        self._flash_status("正在取图…", color=C_SUB)
+
+        def worker():
+            try:
                 r = self._image_http_get(url, timeout=20)
-                if r.status_code != 200 or not r.content:
-                    raise RuntimeError("图片下载失败")
-                data = r.content
-                self._remember_image_bytes(url, data)
+                if r.status_code == 200 and r.content:
+                    self._remember_image_bytes(url, r.content)
+
+                def apply():
+                    fresh = self._image_cache.get(url)
+                    if fresh:
+                        self._write_und_image_clipboard(fresh)
+                    else:
+                        self._flash_status("图片复制失败，可点『复制图链』",
+                                           color="#c0392b")
+
+                self.root.after(0, apply)
+            except Exception as e:
+                self.log.warning(f"复制图片下载失败: {e}")
+                try:
+                    self.root.after(
+                        0, lambda: self._flash_status(
+                            "图片复制失败，可点『复制图链』", color="#c0392b"))
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _write_und_image_clipboard(self, data: bytes):
+        """图片 bytes → PNG → 平台粘贴板（数据就绪时调用，不联网）。"""
+        try:
             im = Image.open(io.BytesIO(data)).convert("RGBA")
             buf = io.BytesIO()
             im.save(buf, format="PNG")
@@ -2135,13 +2249,13 @@ class App:
                 import win32clipboard
                 buf2 = io.BytesIO()
                 im.convert("RGB").save(buf2, format="BMP")
-                data = buf2.getvalue()[14:]
+                dib = buf2.getvalue()[14:]
                 win32clipboard.OpenClipboard()
                 win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
+                win32clipboard.SetClipboardData(win32clipboard.CF_DIB, dib)
                 win32clipboard.CloseClipboard()
             else:
-                self._copy_to_clipboard(url, note="")
+                self._copy_to_clipboard(getattr(self, "_und_image_url", ""), note="")
                 self._flash_status("本平台不支持图片复制，已复制链接")
                 self._copy_toast("✓ 已复制图片链接")
                 return

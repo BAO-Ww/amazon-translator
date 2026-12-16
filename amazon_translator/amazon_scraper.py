@@ -207,35 +207,44 @@ def _pick_asin_from_search(search_html: str, slug_words: str) -> str:
     return best if best_score >= need else ""
 
 
-def _webview_fetch_product_page(url_or_asin: str, timeout: float):
+def _webview_fetch_product_page(url_or_asin: str, timeout: float,
+                                deadline: float | None = None):
     """真实内核抓 dp 页。返回 (html, engine)；引擎失败返回 ("", "")。
 
     流程：dp 页 → 无效且 URL 带 slug 时搜索自愈 → 用真实 ASIN 再抓 dp。
     最多 3 个页面请求（1 dp + 1 搜索 + 1 dp），符合"不硬刚"铁律。
+    v2.12.33：deadline 总预算——每页实际超时取 min(timeout, 剩余预算)，
+    剩余不足 8 秒就不再自愈，杜绝"一次查询跑几分钟"。
     """
     asin = extract_asin(url_or_asin)
     m = re.search(r"(?:www\.|smile\.)?amazon\.([a-z]{2,3}(?:\.[a-z]{2})?)",
                   url_or_asin, re.I)
     tld = m.group(1).lower() if m else "com"
 
+    def _left() -> float:
+        if deadline is None:
+            return timeout
+        return max(0.0, deadline - time.monotonic())
+
     # 语言由 webview_fetcher 里的 AppleLanguages 偏好控制（en-US），
     # Amazon 会按中国 IP 强制下发中文页，URL 参数压不住，必须从偏好层解决
     target = f"https://www.amazon.{tld}/dp/{asin}"
-    html = webview_fetch(target, timeout)
+    html = webview_fetch(target, min(timeout, max(5.0, _left())))
     if html and not is_bot_or_invalid(html):
         return html, "webview"
 
     # ASIN 失效自愈：用户复制的链接偶有 ASIN 损坏（404 狗页），
     # 用 URL 里的商品名 slug 搜索，找重合度最高的真实商品
     slug = _extract_slug_words(url_or_asin)
-    if slug:
+    if slug and _left() >= 8.0:
         search_html = webview_fetch(
             f"https://www.amazon.{tld}/s?k=" + requests.utils.quote(slug),
-            timeout)
+            min(timeout, max(5.0, _left())))
         real_asin = _pick_asin_from_search(search_html, slug)
-        if real_asin:
+        if real_asin and _left() >= 5.0:
             html = webview_fetch(
-                f"https://www.amazon.{tld}/dp/{real_asin}", timeout)
+                f"https://www.amazon.{tld}/dp/{real_asin}",
+                min(timeout, max(5.0, _left())))
             if html and not is_bot_or_invalid(html):
                 return html, "webview"
     return "", ""
@@ -249,11 +258,20 @@ def _ensure_engine_proxy():
         pass
 
 
-def _get_page_html(url_or_asin: str, timeout: float = 10.0):
-    """抓产品页 HTML：真实内核优先，requests 伪装路径后备。返回 (html, engine)。"""
+def _get_page_html(url_or_asin: str, timeout: float = 10.0,
+                   deadline: float | None = None):
+    """抓产品页 HTML：真实内核优先，requests 伪装路径后备。返回 (html, engine)。
+
+    v2.12.33：webview 总超时受 deadline 约束（原 max(30, timeout*3)=90s
+    会把慢网络下的一次查询拖到几分钟）。
+    """
     _ensure_engine_proxy()
     if webview_available():
-        html, engine = _webview_fetch_product_page(url_or_asin, timeout=max(30.0, timeout * 3))
+        wv_timeout = min(max(30.0, timeout * 3), 45.0)
+        if deadline is not None:
+            wv_timeout = min(wv_timeout, max(5.0, deadline - time.monotonic()))
+        html, engine = _webview_fetch_product_page(url_or_asin, timeout=wv_timeout,
+                                                   deadline=deadline)
         if html:
             return html, engine
     soup, html = _fetch_page(url_or_asin, timeout)  # 旧 requests 路径兜底
@@ -897,7 +915,16 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
     v2.12.22：新增 extras_out（填充 ASIN/重量/组件/变体/评分/评论）与
               with_reviews（是否额外抓评论页）。不传则行为与旧版完全一致。
     v2.12.32：同商品 2 小时内存缓存——命中直接返回（extras_out 用缓存快照回填）。
+    v2.12.33：整体 60 秒预算——页面/自愈/评论都在预算内跑，超预算即放弃
+              （评论拿不到就空着，不让用户等几分钟）。
     """
+    t_start = time.monotonic()
+    _FETCH_BUDGET = 60.0
+    deadline = t_start + _FETCH_BUDGET
+
+    def _left() -> float:
+        return max(0.0, deadline - time.monotonic())
+
     key = _product_cache_key(url_or_asin, with_reviews)
     with _PRODUCT_CACHE_LOCK:
         hit = _PRODUCT_CACHE.get(key)
@@ -908,7 +935,7 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
             extras_out.update(dict(cached_extras))
         return cached_result
 
-    html, engine = _get_page_html(url_or_asin, timeout)
+    html, engine = _get_page_html(url_or_asin, timeout, deadline=deadline)
     soup = BeautifulSoup(html, "lxml")
     title = _extract_title(soup)
     if not title:
@@ -940,7 +967,7 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
                 extras_out["url"] = str(url_or_asin).strip()
         except Exception:
             pass
-        if with_reviews:
+        if with_reviews and _left() >= 12.0:
             try:
                 extras_out["reviews"] = fetch_reviews(asin, timeout=min(timeout, 25.0))
             except Exception:
@@ -999,6 +1026,13 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
     if len(info) > _INFO_MAX_CHARS:
         info = info[:_INFO_MAX_CHARS] + "…"
     result = (title, info, image_url, dimensions, price)
+    # v2.12.33：抓取耗时落日志（以后"怎么这么久"直接看日志定位环节）
+    try:
+        from .applog import setup_logger
+        setup_logger().info("抓取完成 engine=%s 耗时=%.1fs 标题长度=%d",
+                            engine, time.monotonic() - t_start, len(title))
+    except Exception:
+        pass
     with _PRODUCT_CACHE_LOCK:
         if len(_PRODUCT_CACHE) >= _PRODUCT_CACHE_MAX:
             for old in sorted(_PRODUCT_CACHE)[:len(_PRODUCT_CACHE) - _PRODUCT_CACHE_MAX + 1]:

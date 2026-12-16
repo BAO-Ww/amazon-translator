@@ -31,11 +31,11 @@ import threading
 import requests
 
 DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
-# v2.12.32：主力换 GLM-4-FlashX（¥0.1/百万 tokens，极速、并发有保障）。
-# 4.7-Flash 虽免费但高峰期常返 HTTP 429/1305（容量限流）+ 读超时，是"翻译很忙"的主因；
-# FlashX 单次约 ¥0.0003，一年成本一杯奶茶，换来的限流/超时消失。
+# v2.12.33：主力换 GLM-4.7-FlashX（同 4.7 代质量，付费档不限流、并发有保障）。
+# 官方核实价 ¥0.5 输入 / ¥3 输出 每百万 tokens，单次约 ¥0.003，一个月几块钱。
+# 免费档 4.7-flash 高峰期常 429/超时；慢网络下配合流式接收避免整段被掐断。
 # 兜底仍是同 key 的 4-Flash（永久免费、基本不限流）。
-DEFAULT_MODEL = "glm-4-flashx-250414"
+DEFAULT_MODEL = "glm-4.7-flashx"
 # 容量限流 / 超时 / 模型不可用时的自动降级备胎（精准度略低，但好过离线词典）。
 FALLBACK_MODEL = "glm-4-flash-250414"
 
@@ -256,7 +256,7 @@ class LLMClient:
         api_key: str,
         base_url: str = DEFAULT_BASE_URL,
         model: str = DEFAULT_MODEL,
-        timeout: float = 15.0,
+        timeout: float = 25.0,
     ):
         if not api_key:
             raise LLMError("API key 为空")
@@ -396,39 +396,81 @@ class LLMClient:
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.2,
+            # v2.12.33：流式输出。慢网络下整体生成可能超过 15~25s，
+            # 非流式会在"干等完整响应"时被读超时掐断；流式只要首包回来
+            # 就持续有数据，read timeout 只约束相邻两片之间的间隔。
+            "stream": True,
         }
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
         last_err = ""
-        # glm-4.7-flash 高峰期会间歇性返回 429（1305 容量限流）：
-        # 带 1.5s/3s 退避重试 2 次，全部撞墙才把错误抛给上层（触发离线兜底）
+        # 429（1305 容量限流）带 1.5s/3s 退避重试 2 次，全部撞墙才抛给上层（触发降级/离线兜底）
         for attempt in range(3):
             try:
-                r = requests.post(url, json=payload, headers=headers, timeout=self.timeout)
+                r = requests.post(url, json=payload, headers=headers,
+                                  timeout=self.timeout, stream=True)
             except requests.RequestException as e:
                 raise LLMError(f"请求大模型失败: {e}") from e
 
-            if r.status_code == 200:
-                break
-            if r.status_code == 429:
-                last_err = f"HTTP 429: {r.text[:120]}"
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise LLMError(f"大模型繁忙（容量限流），已重试 3 次: {last_err}")
-            raise LLMError(f"大模型返回 HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code != 200:
+                err_body = ""
+                try:
+                    r.close()
+                except Exception:
+                    pass
+                if r.status_code == 429:
+                    last_err = f"HTTP 429: {r.text[:120]}" if r.text else "HTTP 429"
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    raise LLMError(f"大模型繁忙（容量限流），已重试 3 次: {last_err}")
+                raise LLMError(f"大模型返回 HTTP {r.status_code}: {err_body or r.text[:200]}")
 
-        try:
-            data = r.json()
-            content = data["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as e:
-            raise LLMError(f"解析大模型响应失败: {e}") from e
+            # 读取 SSE 流：每行 "data: {...}"，拼 delta.content
+            parts: list[str] = []
+            try:
+                for raw in r.iter_lines(decode_unicode=True):
+                    if not raw:
+                        continue
+                    line = raw[5:].strip() if raw.startswith("data:") else raw.strip()
+                    if not line or line == "[DONE]":
+                        if line == "[DONE]":
+                            break
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except ValueError:
+                        continue
+                    if chunk.get("error"):
+                        raise LLMError(f"大模型流式返回错误: {str(chunk['error'])[:150]}")
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    piece = delta.get("content")
+                    if piece:
+                        parts.append(str(piece))
+            except LLMError:
+                raise
+            except requests.RequestException as e:
+                raise LLMError(f"读取大模型流失败: {e}") from e
+            except (ValueError, KeyError, IndexError, TypeError) as e:
+                raise LLMError(f"解析大模型流失败: {e}") from e
+            finally:
+                try:
+                    r.close()
+                except Exception:
+                    pass
 
-        if not content or not str(content).strip():
-            raise LLMError("大模型返回空内容")
-        return str(content)
+            content = "".join(parts)
+            if content.strip():
+                return content
+            last_err = "大模型返回空内容"
+            if attempt < 2:
+                time.sleep(1.0)
+        raise LLMError(last_err or "大模型多次尝试均无有效输出")
 
     # ------------------------------------------------------------------
     def _parse(
