@@ -68,6 +68,38 @@ C_UND_H = 560  # 产品理解竖列初始高（v2.12.28 上下布局，可拖分
 # v2.12.33：首图固定框（内壁 174×162，卡片约 196×180，对齐用户截图红框）
 UND_IMG_BOX_W, UND_IMG_BOX_H = 174, 162
 
+# v2.12.42：变体值中文词典——颜色/件数/常见规格，翻译前先查，不依赖网络
+# 用户要求变体明细「要中文」，在线翻译慢且偶发错译（如 "1"→「第一章」），
+# 本地词典命中即用，稳定且秒出。
+_VARIANT_ZH = {
+    # 颜色
+    "green": "绿色", "black": "黑色", "gray": "灰色", "grey": "灰色",
+    "red": "红色", "blue": "蓝色", "white": "白色", "yellow": "黄色",
+    "orange": "橙色", "purple": "紫色", "pink": "粉色", "silver": "银色",
+    "gold": "金色", "brown": "棕色", "beige": "米色", "clear": "透明",
+    # 件数/单位
+    "pack": "件装", "pcs": "件", "piece": "件", "pieces": "件",
+    "set": "套装", "count": "数量",
+}
+# 颜色组合词（Green/Black 等已覆盖），带括号/连字符的用逐词替换兜底
+
+
+def _variant_to_zh(text: str) -> str:
+    """变体值转中文：本地词典优先 → 逐词替换 → 保留原文。纯数字不动。"""
+    s = str(text or "").strip()
+    if not s:
+        return s
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):   # 纯数字（1/2/4 件数）保持原样
+        return s
+    low = s.lower()
+    if low in _VARIANT_ZH:
+        return _VARIANT_ZH[low]
+    # 逐词替换："Gray (3 Pack)" → "灰色（3 件装）"、"2-arm" → "2-臂"
+    out = s
+    for en, zh in _VARIANT_ZH.items():
+        out = re.sub(r"\b" + re.escape(en) + r"\b", zh, out, flags=re.I)
+    return out
+
 # ===================== 自绘进度条 =====================
 class _ProgressBar(tk.Frame):
     """自绘进度条：替代 ttk.Progressbar 避免 macOS aqua theme 下 indeterminate 模式的黑块渲染 bug。
@@ -1803,13 +1835,8 @@ class App:
         asin_val = str(extras.get("asin", "") or "").strip()
         if asin_val:
             add(0, "ASIN", asin_val, "#6b4fa0")
-        # v2.12.40 二次调整：规格也并入第一排（7 列），排3 只剩建议类
-        var = extras.get("variants") or {}
-        if var.get("count"):
-            vz = extras.get("variants_zh") or {}
-            var_txt = f"{var['count']} 种：" + "、".join(
-                vz.get(str(v)) or str(v) for v in var.get("values", []))
-            add(0, "规格", var_txt, C_UND_ACC)
+        # v2.12.42：规格不再塞进第一排小格（一行摘要看不出有几个变体、
+        # 每个是什么），改为下方独立整行卡片逐条列出。见 render 段 var_detail。
 
         # 排3：改善建议 / 选品建议 / 链接
         review_advice = str(und.get("review_advice", "") or "").strip()
@@ -1849,13 +1876,24 @@ class App:
         if intro_text:
             field_row("产品介绍", intro_text, C_UND_ACC)
 
-        # v2.12.36：直连被拦降级说明——不静默，让用户知道哪些行是因拦截缺失
-        if extras.get("_lite"):
-            field_row("数据说明",
-                      "本次直连被亚马逊拦截，商品详情页打不开；标题/图片/价格/"
-                      "评分/评价已从搜索结果和评论页取到，尺寸/重量/产品介绍"
-                      "只存在于详情页，暂时拿不到",
-                      C_SUB)
+        # v2.12.42：变体明细独立整行卡片——逐条列出「共几个变体 + 每个是什么/多少钱」
+        # 用户反馈：一句「N 种：…」摘要看不出有几个变体、每个变体是什么。
+        var = extras.get("variants") or {}
+        if var.get("count"):
+            vz = extras.get("variants_zh") or {}
+            dim_name = str(var.get("dim") or "").strip()
+            items = var.get("items") or []
+            lines = [f"共 {var['count']} 个变体" + (f"（{dim_name}）" if dim_name else "")]
+            for i, it in enumerate(items, 1):
+                name = vz.get(str(it.get("name"))) or str(it.get("name") or "").strip()
+                price = self._only_number(it.get("price"))
+                seg = f"{i}. {name}"
+                if price:
+                    seg += f"  ${price}"
+                lines.append(seg)
+            field_row("变体规格", "\n".join(lines), C_UND_ACC)
+
+        # v2.12.42：已移除「数据说明」降级提示行（用户要求不显示）。
 
         # 客户差评：保留为独占整行（未列入用户指定 4 排，但信息重要）
         rev = extras.get("reviews") or {}
@@ -1952,19 +1990,18 @@ class App:
         self.root.after_idle(self._fill_und_image)
 
     def _photo_cover_from_bytes(self, data: bytes, w: int, h: int):
-        """v2.12.40：图片 bytes → 填充式 PhotoImage（等比放大铺满 w×h，
-        超出部分居中裁掉，不留白边）。失败回退 None。"""
+        """v2.12.42：图片 bytes → 适配式 PhotoImage（等比缩放完整放入 w×h，
+        不裁切；不足处留白）。v2.12.40 曾用 cover 铺满裁切，细长图（如钳子）
+        两端被切掉，用户要求「适配这个框」= 完整显示，故改为 contain。"""
         try:
             im = Image.open(io.BytesIO(data)).convert("RGB")
             iw, ih = im.size
-            scale = max(w / iw, h / ih)
+            scale = min(w / iw, h / ih)   # contain：整图放得下，不裁切
             nw, nh = max(1, int(iw * scale + 0.5)), max(1, int(ih * scale + 0.5))
             im = im.resize((nw, nh), Image.LANCZOS)
-            left, top = max(0, (nw - w) // 2), max(0, (nh - h) // 2)
-            im = im.crop((left, top, min(nw, left + w), min(nh, top + h)))
             return ImageTk.PhotoImage(im)
         except Exception as e:
-            self.log.warning(f"图片填充失败: {e}")
+            self.log.warning(f"图片适配失败: {e}")
             return None
 
     def _fill_und_image(self):
@@ -2178,7 +2215,9 @@ class App:
         except ValueError:
             return ""
         low = s.lower()
-        if "lb" in low or "磅" in s:
+        # v2.12.42：Amazon 用完整拼写 "pounds"（非 lb 缩写），旧判断只认 "lb"
+        # → "7.99 pounds" 落 else 当克 → 显示 8 克（实际 3.62 千克）。补 pound 匹配。
+        if "lb" in low or "pound" in low or "磅" in s:
             grams = val * 453.592
         elif "oz" in low or "ounce" in low or "盎司" in s:
             grams = val * 28.3495
@@ -2784,6 +2823,14 @@ class App:
                         if vals:
                             vz = {}
                             for v in vals[:12]:
+                                # v2.12.42：本地词典优先（颜色/件数秒出中文，稳）
+                                zh_local = _variant_to_zh(v)
+                                if zh_local != v:
+                                    vz[v] = zh_local
+                                    continue
+                                # 纯数字（1/2/4 件数）跳过——机翻会译成「第一章」
+                                if re.fullmatch(r"\d+(?:\.\d+)?", v):
+                                    continue
                                 try:
                                     zh = self.translator.translate(v)
                                 except Exception:

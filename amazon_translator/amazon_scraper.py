@@ -796,6 +796,84 @@ def _num_price(t: str) -> str:
     return m.group(1).replace(",", "") if m else ""
 
 
+def _extract_buybox_price(soup, html: str = "") -> str:
+    """v2.12.42：从 Amazon 新版权威隐藏结构取『当前选中变体』买盒价。
+
+    Amazon 详情页在 twister 容器旁放置隐藏 div：
+      <div class="a-section aok-hidden twister-plus-buying-options-price-data">
+        {"desktop_buybox_group_1":[{"displayPrice":"$19.99","priceAmount":19.99,
+          "currencySymbol":"$",
+          "offerListingId":"...","buyingOptionType":"NEW"}]}
+      </div>
+    该结构对应当前选中变体，不会混入「Customers also viewed」广告位价格。
+    实测 2026-12-17 存储页 priceAmount 共 22 处，仅此处是商品真实价
+    （其余是广告推荐位 18.69 / 35.98 / 14.24 等），旧版全页首个
+    priceAmount 兜底会取错。
+    """
+    try:
+        for div in soup.find_all(
+                "div", class_=re.compile(r"twister-plus-buying-options-price-data", re.I)):
+            raw = div.get_text(strip=True)
+            if not raw:
+                continue
+            obj = None
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                m = re.search(r"\{.*\}", raw, re.S)
+                if m:
+                    try:
+                        obj = json.loads(m.group(0))
+                    except Exception:
+                        pass
+            if not isinstance(obj, dict):
+                continue
+            for key in ("desktop_buybox_group_1", "desktop_buybox_group_0",
+                        "desktop_buybox_group"):
+                entries = obj.get(key)
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    sym = str(entry.get("currencySymbol") or "").strip()
+                    if sym and sym != "$":
+                        continue  # 非美元价，不给误导数字
+                    amt = entry.get("priceAmount")
+                    if amt not in (None, ""):
+                        v = _num_price(str(amt))
+                        if v:
+                            return v
+                    disp = str(entry.get("displayPrice") or "")
+                    if "$" in disp:
+                        v = _num_price(disp)
+                        if v:
+                            return v
+    except Exception:
+        pass
+    # HTML 被截断/类名变化时正则兜底（仍限定在该隐藏结构附近）
+    try:
+        m = re.search(
+            r"twister-plus-buying-options-price-data[^>]*>\s*(\{.*?\})\s*</div>",
+            html, re.I | re.S)
+        if m:
+            obj = json.loads(m.group(1))
+            for entries in (obj or {}).values():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    if str(entry.get("currencySymbol") or "").strip() not in ("", "$"):
+                        continue
+                    v = _num_price(str(entry.get("priceAmount") or entry.get("displayPrice") or ""))
+                    if v:
+                        return v
+    except Exception:
+        pass
+    return ""
+
+
 def _extract_variant_price(soup, html: str = "", asin: str = "") -> str:
     """v2.12.21：从 inline twister JSON 取『当前选中规格』对应的价格。
 
@@ -859,14 +937,23 @@ def _extract_variant_price(soup, html: str = "", asin: str = "") -> str:
         pass
 
     # ② 整页正则：抓 SELECTED 变体块里的价格（a-state 被 HTML 转义时的兜底）
+    # v2.12.42：旧写法 .{0,800}? 会跨越变体边界，把『下一个变体』的价格
+    # 当成 SELECTED 变体的价（用户反馈价格不对的根因之一）。现在按
+    # defaultAsin / dimensionValueState 截断，只在同一个变体块内找价。
     try:
-        for m in re.finditer(
-            r"dimensionValueState\s*:\s*[\"']SELECTED[\"']"
-            r".{0,800}?priceWithoutCurrencySymbol\s*:\s*[\"']([\d.]+)[\"']",
-            html, re.I | re.S):
-            v = _num_price(m.group(1))
-            if v:
-                return v
+        for sel in re.finditer(
+                r"dimensionValueState\s*:\s*[\"']SELECTED[\"']", html, re.I):
+            block = html[sel.end():sel.end() + 800]
+            boundary = re.search(
+                r"dimensionValueState\s*:|defaultAsin\s*:", block, re.I)
+            if boundary:
+                block = block[:boundary.start()]
+            pm = re.search(
+                r"priceWithoutCurrencySymbol\s*:\s*[\"']([^\"']+)[\"']", block, re.I)
+            if pm:
+                v = _num_price(pm.group(1))
+                if v:
+                    return v
     except Exception:
         pass
     return ""
@@ -879,6 +966,11 @@ def _extract_price(soup, html: str = "", asin: str = "") -> str:
     """
     def _num(t: str) -> str:
         return _num_price(t)
+
+    # v2.12.42：新版隐藏 twister 买盒结构最权威（当前选中变体专属）
+    buybox = _extract_buybox_price(soup, html)
+    if buybox:
+        return buybox
 
     variant = _extract_variant_price(soup, html, asin)
     if variant:
@@ -915,7 +1007,10 @@ def _extract_price(soup, html: str = "", asin: str = "") -> str:
         m = re.search(r'"displayAmount"\s*:\s*"([^"]*?\d[^"]*?)"', html)
         if m:
             return _num(m.group(1))
-        m = re.search(r'"priceAmount"\s*:\s*([\d.]+)', html)
+        # v2.12.42：不能全页抓首个 priceAmount——实测广告推荐位也有该字段，
+        # 顺序靠前时会把广告价当商品价。必须带 USD 符号上下文才采信。
+        m = re.search(
+            r'"priceAmount"\s*:\s*([\d.]+)\s*,\s*"currencySymbol"\s*:\s*"\$"', html)
         if m:
             return _num(m.group(1))
     return ""
@@ -996,6 +1091,26 @@ def _extract_variants(soup, html: str = "") -> dict:
             labels = (data.get("variationDisplayLabels") or {}) if isinstance(data, dict) else {}
             if not dims or not isinstance(dims, dict):
                 continue
+            # v2.12.42：按业务优先级选主变体维度——颜色/尺寸/款式优先，
+            # 纯数量维度（1/2/4 件）靠后。旧代码取第一个有值维度就 break，
+            # 件数维度排在颜色前时被误选中 → 界面显示「3 种：1、2、4」而
+            # 真实变体是颜色 4 种，用户看不懂。
+            _DIM_PRI = {
+                "color_name": 0, "color": 0, "colour_name": 0,
+                "style_name": 1, "style": 1,
+                "size_name": 2, "size": 2,
+                "pattern_name": 3, "model_name": 3, "material": 3,
+                "package_size_name": 8, "count": 9, "number_of_items": 9,
+            }
+            _DIM_ZH = {
+                "color_name": "颜色", "color": "颜色", "colour_name": "颜色",
+                "size_name": "尺寸", "size": "尺寸",
+                "style_name": "款式", "style": "款式",
+                "pattern_name": "图案", "model_name": "型号",
+                "material": "材质", "package_size_name": "包装规格",
+                "count": "数量", "number_of_items": "数量",
+            }
+            candidates = []  # (优先级, dim_key, dim_label, vals, items)
             for dim_key, items in dims.items():
                 if not isinstance(items, list):
                     continue
@@ -1005,13 +1120,54 @@ def _extract_variants(soup, html: str = "") -> dict:
                         v = str(it.get("dimensionValueDisplayText") or "").strip()
                         if v:
                             vals.append(v)
-                if vals:
-                    result = {
-                        "dim": str(labels.get(dim_key) or dim_key).strip(),
-                        "values": vals,
-                        "count": len(vals),
-                    }
-                    break
+                if not vals:
+                    continue
+                raw_label = str(labels.get(dim_key) or dim_key).strip()
+                dim_label = _DIM_ZH.get(raw_label.lower(), raw_label)
+                pri = _DIM_PRI.get(str(dim_key).lower(),
+                                   _DIM_PRI.get(raw_label.lower(), 5))
+                candidates.append((pri, str(dim_key), dim_label, vals, items))
+            if candidates:
+                candidates.sort(key=lambda x: x[0])
+                _, _, dim_label, vals, main_items = candidates[0]
+                # v2.12.42：逐变体明细（名称/ASIN/价格/缩略图）——用户要求说清
+                # 「有几个变体、每个变体是什么、什么价」，不再只给一句摘要。
+                details = []
+                for it in main_items:
+                    if not isinstance(it, dict):
+                        continue
+                    name = str(it.get("dimensionValueDisplayText") or "").strip()
+                    if not name:
+                        continue
+                    price = ""
+                    for sl in (it.get("slots") or []):
+                        if not isinstance(sl, dict):
+                            continue
+                        dd = sl.get("displayData") or {}
+                        if not isinstance(dd, dict):
+                            continue
+                        # v2.12.42：统一抽成纯数字，避免 '$19.99' 再被 UI 拼成 '$$19.99'
+                        for pkey in ("priceWithoutCurrencySymbol", "priceAmount"):
+                            raw_p = dd.get(pkey)
+                            if raw_p:
+                                pv = _num_price(str(raw_p))
+                                if pv:
+                                    price = pv
+                                    break
+                        if price:
+                            break
+                    img = ""
+                    ia = it.get("imageAttribute") or {}
+                    if isinstance(ia, dict):
+                        img = str(ia.get("url") or "").strip()
+                    details.append({
+                        "name": name,
+                        "asin": str(it.get("defaultAsin") or "").strip(),
+                        "price": price,
+                        "image": img,
+                    })
+                result = {"dim": dim_label, "values": vals,
+                          "count": len(vals), "items": details}
             if result:
                 break
     except Exception:
@@ -1022,7 +1178,14 @@ def _extract_variants(soup, html: str = "") -> dict:
             vals = re.findall(r'dimensionValueDisplayText\s*:\s*"([^"]+)"', html)
             vals = [v.strip() for v in vals if v.strip()]
             if vals:
-                result = {"dim": "变体规格", "values": vals[:20], "count": len(vals[:20])}
+                # v2.12.42：兜底也尽量带出维度名（如 color_name → 颜色）
+                dm = re.search(r'"(color_name|size_name|style_name|pattern_name|model_name)"\s*:', html)
+                dkey = dm.group(1) if dm else ""
+                dim_zh = {"color_name": "颜色", "size_name": "尺寸", "style_name": "款式",
+                          "pattern_name": "图案", "model_name": "型号"}.get(dkey, "变体规格")
+                result = {"dim": dim_zh, "values": vals[:20], "count": len(vals[:20]),
+                          "items": [{"name": v, "asin": "", "price": "", "image": ""}
+                                    for v in vals[:20]]}
         except Exception:
             pass
     return result
