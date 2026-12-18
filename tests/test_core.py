@@ -18,7 +18,7 @@ from amazon_translator.amazon_scraper import (
     _extract_weight, _extract_components, _extract_variants,
     _extract_ratings, _parse_reviews_html,
 )
-from amazon_translator.keywords import extract_keywords_tiered
+from amazon_translator.keywords import extract_keywords_tiered, is_verbatim
 
 
 # ---------------- LLM JSON 解析 ----------------
@@ -127,6 +127,22 @@ def test_keywords_tiered_structure():
 
 def test_keywords_empty_title():
     assert extract_keywords_tiered("") == {"precise": [], "main": [], "related": []}
+
+
+def test_is_verbatim_normalizes_punctuation():
+    title = "2-Arm Alligator Clips, Laminate Flooring Tools, Wood & Tile Spacers"
+    # 原文片段（含连字符/大小写差异）→ True
+    assert is_verbatim("2-Arm Alligator Clips", title)
+    assert is_verbatim("2 arm alligator", title)
+    assert is_verbatim("Wood & Tile Spacers", title)
+    # AI 编造 / 组合词 → False（只标记不过滤，词本身仍显示）
+    assert not is_verbatim("flooring installation kit", title)
+    assert not is_verbatim("heavy duty puller", title)
+
+
+def test_is_verbatim_empty_inputs():
+    assert not is_verbatim("", "some title")
+    assert not is_verbatim("abc", "")
 
 
 # ---------------- config key 语义 ----------------

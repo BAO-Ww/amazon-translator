@@ -20,7 +20,7 @@ from tkinter import ttk, messagebox, font as tkfont
 from PIL import Image, ImageDraw, ImageTk
 
 from .translator import Translator
-from .keywords import extract_keywords_tiered
+from .keywords import extract_keywords_tiered, is_verbatim
 from .amazon_scraper import fetch_product, extract_asin, fetch_image_by_title
 from .webview_fetcher import (
     configure_proxy, register_tk_root, cancel_pending, fetch_cancelled,
@@ -589,9 +589,6 @@ class App:
         self._build_body(top_frame)
         self._build_keyword_section(bottom_frame)
 
-    def _build_footer(self):
-        pass  # 底部按钮已移除：译文点击即复制；清空=全选删除
-
     # -------------------- Header --------------------
     def _build_header(self):
         header = tk.Frame(self.root, bg=C_CARD, height=42)
@@ -989,18 +986,6 @@ class App:
         return card
 
     # -------------------- Footer --------------------
-    def _build_footer(self):
-        bar = tk.Frame(self.root, bg=C_PAGE)
-        bar.pack(fill="x", padx=18, pady=(0, 12))
-
-        left = tk.Frame(bar, bg=C_PAGE)
-        left.pack(side="left")
-
-        self._btn_copy   = _ghost_button(left, "复制译文", self.copy_output, width=8)
-        self._btn_copy.widget.pack(side="left", padx=(0, 8))
-        self._btn_clear  = _ghost_button(left, "清空",     self.clear_all, width=6)
-        self._btn_clear.widget.pack(side="left", padx=(0, 8))
-
     # -------------------- LLM --------------------
     def _init_llm(self):
         self.llm_client = None
@@ -2496,7 +2481,8 @@ class App:
         except Exception:
             pass
 
-    def _render_keywords(self, kws_by_tier: dict, engine: str = "", kw_zh: dict | None = None):
+    def _render_keywords(self, kws_by_tier: dict, engine: str = "",
+                         kw_zh: dict | None = None, title: str = ""):
         self._clear_keywords()
         kw_zh = kw_zh or {}
         total = sum(len(v) for v in kws_by_tier.values())
@@ -2531,6 +2517,11 @@ class App:
             for kw in kws:
                 z = kw_zh.get(kw, "") or zh_ci.get(kw.strip().lower(), "")
                 display = f"{kw}\n{z}" if z else kw
+                # v2.12.43：精准词 verbatim 核对——只标记不过滤。
+                # 精准铁律要求必须是标题原文连续片段；非原文词加浅色标记，
+                # 词本身照常显示、复制仍用原 kw（_all_keywords 不变）。
+                if tier == "precise" and title and not is_verbatim(str(kw), title):
+                    display += "\n[非原文·核对]"
                 specs.append((display, fg, kw))
             self._tier_chips[tier] = specs
             self._all_keywords.extend(kws)
@@ -3078,9 +3069,10 @@ class App:
             self._set_output(result)
             # 顺序重要：_render_keywords 内部会 _clear_keywords（隐藏旧理解卡），
             # 所以必须先渲染关键词，最后再显示本次的理解卡，否则刚显示就被清掉。
-            self._render_keywords(kws, engine, kw_zh)
             payload = src_payload if isinstance(src_payload, tuple) else (str(src_payload), "", "")
             title, pinfo, img_url, dims, price = (tuple(payload) + ("", "", "", "", ""))[:5]
+            # v2.12.43：传标题给关键词区，精准词档做 verbatim 原文核对标记
+            self._render_keywords(kws, engine, kw_zh, title=str(title))
             self._render_understanding(und, product_info=pinfo,
                                        image_url=str(img_url or ""),
                                        dimensions=str(dims or ""), price=str(price or ""),

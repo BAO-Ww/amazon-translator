@@ -642,6 +642,33 @@ def extract_keywords(title: str, top_k: int = 14) -> List[Tuple[str, float]]:
     return final[:top_k]
 
 
+def is_verbatim(kw: str, title: str) -> bool:
+    """判断关键词是否为标题原文的连续片段（精准铁律核对用）。
+
+    v2.12.43：只标记不过滤——精准词档若出现非原文词，界面给浅色提示，
+    但词本身照常显示、照常可复制，AI 的好答案一个不删。
+
+    归一化规则（只为消除排版差异，不做词形/同义推断）：
+      - 大小写统一、首尾空白
+      - 连字符/下划线/斜杠/撇号 → 空格（"2-arm" ≈ "2 arm"）
+      - 连续空白折叠成一个
+    归一化后 kw 必须是 title 的连续子串才算原文。
+
+    空标题返回 False（无法核对时不误导为"原文"）；空关键词返回 False。
+    """
+    def _norm(s: str) -> str:
+        s = (s or "").strip().lower()
+        s = re.sub(r"[-_/\\'’]", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        return s
+
+    k = _norm(kw)
+    t = _norm(title)
+    if not k or not t:
+        return False
+    return k in t
+
+
 def extract_keywords_display(title: str, top_k: int = 14) -> List[str]:
     return [kw for kw, _ in extract_keywords(title, top_k)]
 
