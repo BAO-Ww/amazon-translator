@@ -113,6 +113,39 @@ def _fetch_tags(timeout: float) -> list[str]:
     return tags
 
 
+def _has_platform_asset(assets) -> bool:
+    """v2.12.45：响应里是否已有当前平台可安装资产。
+
+    双平台 CI 并行，tag 可能先于某一平台构建完成出现（实测 v2.12.44 macOS
+    runner 排队时 Release 只有 Windows exe）。此时若报新版本，Mac 客户端会
+    误下 Windows 安装包且无法自动安装。故两个取版本源都必须先确认当前平台
+    资产就绪，否则当作该源暂无更新。
+
+    兼容代理源 assets 字典（windows/macos）与 GitHub API assets 列表。
+    """
+    if os.name == "nt":
+        ext, plat_keys = ".exe", ("windows", "win")
+    else:
+        ext, plat_keys = ".dmg", ("macos", "mac")
+
+    if isinstance(assets, dict):
+        for k in plat_keys:
+            info = assets.get(k)
+            if isinstance(info, dict) and str(info.get("name") or "").lower().endswith(ext):
+                return True
+            if isinstance(info, str) and info.lower().endswith(ext):
+                return True
+        return False
+    if isinstance(assets, list):
+        for a in assets:
+            name = str((a or {}).get("name") if isinstance(a, dict) else (a or "")).lower()
+            if name.endswith(ext):
+                if os.name == "nt" or "mac" in name:
+                    return True
+        return False
+    return False
+
+
 def _fetch_latest_tag(timeout: float) -> Optional[str]:
     """直连 GitHub API 取 latest tag（公开仓才行；私有仓 404 → None）。"""
     try:
@@ -123,7 +156,11 @@ def _fetch_latest_tag(timeout: float) -> Optional[str]:
         )
         if r.status_code != 200:
             return None  # 私有仓 / 限流 / 无 release：静默
-        return str((r.json() or {}).get("tag_name") or "").strip() or None
+        data = r.json() or {}
+        # v2.12.45：tag 可能早于当前平台资产出现，未就绪时不报新版
+        if not _has_platform_asset(data.get("assets")):
+            return None
+        return str(data.get("tag_name") or "").strip() or None
     except Exception:
         return None
 
@@ -140,6 +177,9 @@ def _fetch_tag_from_proxy(base: str, timeout: float) -> Optional[str]:
             _log(f"代理源返回 HTTP {r.status_code}: {base}")
             return None
         data = r.json() or {}
+        # v2.12.45：只报当前平台资产已就绪的 tag，避免 Mac 白下 Windows exe
+        if not _has_platform_asset(data.get("assets")):
+            return None
         tag = str(data.get("tag") or data.get("version") or "").strip()
         if tag and not tag.startswith("v"):
             tag = "v" + tag
@@ -257,13 +297,7 @@ def _resolve_asset_from_proxy(base: str, timeout: float) -> Optional[dict]:
         platform = "windows" if os.name == "nt" else "macos"
         info = assets.get(platform) or {}
         name = str(info.get("name") or "").strip()
-        if not name:
-            # 没按平台给就按后缀兜底
-            for v in assets.values():
-                if _asset_kind(str((v or {}).get("name", ""))) in ("installer", "portable", "dmg"):
-                    name = str(v["name"])
-                    info = v
-                    break
+        # v2.12.45：绝不跨平台按后缀兜底 —— 当前平台没资产就返回 None
         if not name:
             return None
         key = _access_key()

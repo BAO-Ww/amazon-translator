@@ -412,6 +412,51 @@ def test_resolve_asset_from_proxy_picks_platform(monkeypatch):
         assert asset["sha256"] == expect_sha, (plat, asset)
 
 
+def test_updater_never_reports_or_downloads_other_platform(monkeypatch):
+    """v2.12.45：tag 先于某平台资产出现时，不报新版、不跨平台误下安装包。
+
+    CI 双平台并行，实测 v2.12.44 macOS runner 排队时 Release 只有 Windows exe，
+    Mac 客户端因此下载了 Setup.exe 且无法自动安装。两个版本源和选包函数都
+    必须先确认当前平台资产就绪。
+    """
+    from amazon_translator import updater
+    only_win = {
+        "version": "9.9.9", "tag": "v9.9.9",
+        "assets": {
+            "windows": {"name": "AmazonTranslator-Setup-9.9.9.exe",
+                        "digest": "sha256:" + "a" * 64},
+        },
+    }
+    monkeypatch.setattr(updater, "_proxy_headers", lambda: {})
+    monkeypatch.setattr(updater, "_access_key", lambda: "")
+    monkeypatch.setattr(updater, "requests", _FakeRequests({
+        "https://proxy.example.com/version": only_win,
+        updater._API_URL: {
+            "tag_name": "v9.9.9",
+            "assets": [
+                {"name": "AmazonTranslator-Setup-9.9.9.exe",
+                 "browser_download_url": "https://x/setup.exe"},
+            ],
+        },
+    }))
+    # macOS 视角：只有 Windows 资产 → 不报新版、不选包
+    monkeypatch.setattr(updater.os, "name", "posix")
+    assert updater._has_platform_asset(only_win["assets"]) is False
+    assert updater._fetch_tag_from_proxy("https://proxy.example.com", 1.0) is None
+    assert updater._fetch_latest_tag(1.0) is None
+    assert updater._resolve_asset_from_proxy("https://proxy.example.com", 1.0) is None
+    assert updater.check_latest(1.0) is None
+
+    # Windows 视角：同一响应应当正常报新版并选到 Setup
+    monkeypatch.setattr(updater.os, "name", "nt")
+    assert updater._has_platform_asset(only_win["assets"]) is True
+    assert updater._fetch_tag_from_proxy("https://proxy.example.com", 1.0) == "v9.9.9"
+    assert updater._fetch_latest_tag(1.0) == "v9.9.9"
+    assert updater.check_latest(1.0) == "9.9.9"
+    asset = updater._resolve_asset_from_proxy("https://proxy.example.com", 1.0)
+    assert asset and asset["name"] == "AmazonTranslator-Setup-9.9.9.exe"
+
+
 class _FakeResponse:
     def __init__(self, payload, status=200):
         self._payload = payload
