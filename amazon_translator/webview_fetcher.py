@@ -354,6 +354,10 @@ def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
             box["html"] = ""
             done.set()
             return
+        # v2.12.44：详情页再等买盒/价格/库存节点出现，避免截到半成品页
+        if _is_product_url(url):
+            _mac_wait_detail_ready(
+                wv, token, max_wait=min(4.0, max(0.0, timeout - (time.monotonic() - t0))))
         _mac_eval(wv, box, done)
         # completion handler 回来前继续交替泵事件，不能"泵固定 3 秒就不管"
         t1 = time.monotonic()
@@ -386,7 +390,22 @@ def _mac_load_and_get(wv, url: str, timeout: float, box: dict,
             return
         if not state["settled"]:
             state["settled"] = True
+            state["ready_t0"] = time.time()
             _mac_call_later(poll, 2.0)
+            return
+        # v2.12.44：详情页等买盒节点就绪（与主线程分支同策略）
+        if _is_product_url(url) and not state.get("ready", False):
+            b: dict = {}
+            d = threading.Event()
+            _mac_eval_js_once(wv, _DETAIL_READY_JS, b, d)
+
+            def _check_ready(b=b):
+                if b.get("out") or time.time() - state["ready_t0"] >= 4.0:
+                    state["ready"] = True
+                    _mac_call_later(poll, 0.1)
+                else:
+                    _mac_call_later(poll, 0.3)
+            _mac_call_later(_check_ready, 0.15)
             return
         _mac_eval(wv, box, done)
 
@@ -425,6 +444,49 @@ def _poll_handler(box: dict, done: threading.Event):
             box["out"] = out
             done.set()
     return handler
+
+
+# v2.12.44：详情页关键节点探针。
+# 标题/首图是服务端渲染、最先到达；价格/买盒/库存常由异步 XHR 注入。
+# 旧版固定 1.2s 沉降就取 outerHTML，容易截到「标题有、详情空」的半成品页。
+_DETAIL_READY_JS = (
+    "(function(){"
+    "var s=['#corePrice_feature_div','#corePriceDisplay_desktop_feature_div',"
+    "'#apex_desktop .a-price','#availability',"
+    "'#availabilityInsideBuyBox_feature_div','#buybox','#newBuyBoxPrice',"
+    "'#detailBullets_feature_div','#productDetails_detailBullets_sections1'];"
+    "for(var i=0;i<s.length;i++){"
+    "if(document.querySelector(s[i]))return s[i];}"
+    "return '';})()"
+)
+
+
+def _is_product_url(url: str) -> bool:
+    """是否 Amazon 商品详情页（只有详情页才需要等买盒节点）。"""
+    return bool(re.search(r"/(?:dp|gp/product|product)/[A-Z0-9]{10}",
+                          str(url or ""), re.I))
+
+
+def _mac_wait_detail_ready(wv, token, max_wait: float = 4.0) -> bool:
+    """主线程：等详情页买盒/价格/库存节点渲染出来（最多 max_wait 秒）。
+
+    每轮用 _mac_eval_js_once + _pump_events 交替泵 Cocoa 与 Tk，
+    UI 保持可点、取消随时生效。返回 True=就绪，False=超时/取消。
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < max_wait:
+        box: dict = {}
+        done = threading.Event()
+        _mac_eval_js_once(wv, _DETAIL_READY_JS, box, done)
+        tw = time.monotonic()
+        while not done.is_set() and time.monotonic() - tw < 0.5:
+            if not _pump_events(0.08, token):
+                return False
+        if box.get("out"):
+            return True
+        if not _pump_events(0.3, token):
+            return False
+    return False
 
 
 def _mac_eval_on_page(wv, url: str, js: str, timeout: float, settle: float,

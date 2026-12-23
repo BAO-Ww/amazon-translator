@@ -1298,9 +1298,36 @@ def _product_cache_key(url_or_asin: str, with_reviews: bool) -> str:
     return f"{base}::rev={1 if with_reviews else 0}"
 
 
+def _is_partial_detail_page(title: str, price: str, dimensions: str,
+                            extras: dict | None, info: str) -> bool:
+    """v2.12.44：判定「标题抓到、核心详情全缺」的残缺/精简页。
+
+    Amazon 偶尔下发只有标题与首图的半成品页（异步 XHR 未渲染完或软拦精简页）。
+    这类页面绝不能当有效详情页缓存，否则用户会反复看到「标题有、价格/重量/
+    ASIN/变体/产品介绍全空」。
+
+    判据刻意保守：仅当*多项核心详情同时为空*才判残缺，避免把真正无价/无货
+    但 description/评价完整的特殊商品误判为软拦。首图(image_url)不作为判据
+    ——残缺页通常仍带首图。
+    """
+    if not str(title or "").strip():
+        return False
+    ex = extras or {}
+    rt = ex.get("ratings") or {}
+    var = ex.get("variants") or {}
+    signals = (
+        price, dimensions,
+        ex.get("weight"), ex.get("components"),
+        rt.get("avg"), rt.get("count"), var.get("count"),
+        info,
+    )
+    return not any(str(x or "").strip() for x in signals)
+
+
 def fetch_product(url_or_asin: str, timeout: float = 10.0,
                   extras_out: dict | None = None,
-                  with_reviews: bool = False) -> tuple[str, str, str, str, str]:
+                  with_reviews: bool = False,
+                  _partial_retry: bool = True) -> tuple[str, str, str, str, str]:
     """抓产品标题 + 介绍 + 首图 URL + 产品尺寸 + 标价。
 
     返回 (title, info, image_url, dimensions, price) —— 保持 5 元组向后兼容。
@@ -1439,6 +1466,34 @@ def fetch_product(url_or_asin: str, timeout: float = 10.0,
     info = "\n".join(parts)
     if len(info) > _INFO_MAX_CHARS:
         info = info[:_INFO_MAX_CHARS] + "…"
+
+    # v2.12.44：残缺页保护——标题有但核心详情全缺 = 半成品/精简页。
+    # ① 即时重抓一次（大概率是异步区块尚未渲染完，重抓即可拿到完整页）；
+    # ② 仍残缺则存档诊断、不写 _PRODUCT_CACHE、抛错交外层自愈重试链，
+    #    绝不让「标题有、详情空」的残缺结果被缓存 2 小时反复显示。
+    if _is_partial_detail_page(title, price, dimensions, extras_out, info):
+        try:
+            from .applog import setup_logger
+            _log_partial = setup_logger()
+        except Exception:
+            _log_partial = None
+        if _log_partial:
+            _log_partial.info("抓取到残缺详情页（仅标题无详情，engine=%s）", engine)
+        if _partial_retry:
+            return fetch_product(url_or_asin, timeout=timeout,
+                                 extras_out=extras_out, with_reviews=with_reviews,
+                                 _partial_retry=False)
+        try:
+            import pathlib as _p
+            diag = _p.Path(_config.config_path()).parent / "last_dp.html"
+            diag.write_text(html, errors="ignore")
+            if _log_partial:
+                _log_partial.info("重抓仍残缺，页面已存 last_dp.html（诊断用）")
+        except Exception:
+            pass
+        raise RuntimeError(
+            "Amazon 返回精简页（仅标题无详情），正在自动重试，请稍候")
+
     result = (title, info, image_url, dimensions, price)
     # v2.12.33：抓取耗时落日志（以后"怎么这么久"直接看日志定位环节）
     try:

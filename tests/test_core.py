@@ -16,8 +16,9 @@ from amazon_translator.updater import is_newer
 from amazon_translator.amazon_scraper import (
     extract_asin, _extract_price, _extract_dimensions,
     _extract_weight, _extract_components, _extract_variants,
-    _extract_ratings, _parse_reviews_html,
+    _extract_ratings, _parse_reviews_html, _is_partial_detail_page,
 )
+from amazon_translator.webview_fetcher import _is_product_url
 from amazon_translator.keywords import extract_keywords_tiered, is_verbatim
 
 
@@ -571,3 +572,27 @@ def test_parse_reviews_html_separates_negative():
     assert len(r["reviews"]) == 2
     assert len(r["negative"]) == 1 and r["negative"][0]["stars"] == "2.0"
     assert len(r["positive"]) == 1 and "Great" in r["positive"][0]["body"]
+
+
+# ---------------- v2.12.44 残缺详情页保护 ----------------
+
+def test_is_partial_detail_page_detects_title_only_page():
+    # 标题有 + 首图有，但价格/尺寸/重量/评价/介绍全空 → 残缺页
+    assert _is_partial_detail_page("Amazon.com: Zoon 8 Spring Clip Gripper",
+                                   "", "", {"ratings": {}}, "")
+
+
+def test_is_partial_detail_page_keeps_real_products():
+    ex = {"weight": "11.2 ounces", "ratings": {"avg": "4.5", "count": "265"}}
+    assert not _is_partial_detail_page("Some Product", "", "", ex, "")
+    assert not _is_partial_detail_page("Some Product", "43.73", "", {}, "")
+    assert not _is_partial_detail_page("Some Product", "", "", {}, "· Bullet one")
+    # 标题为空时不判残缺（由原有"未识别到标题"逻辑处理）
+    assert not _is_partial_detail_page("", "", "", {}, "")
+
+
+def test_is_product_url_only_matches_dp():
+    assert _is_product_url("https://www.amazon.com/dp/B0HVBXBB52")
+    assert _is_product_url("https://www.amazon.com/gp/product/B0HVBXBB52")
+    assert not _is_product_url("https://www.amazon.com/s?k=spring+clips")
+    assert not _is_product_url("https://www.amazon.com/")
