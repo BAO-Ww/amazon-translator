@@ -27,6 +27,7 @@ from .webview_fetcher import (
 )
 from .llm import LLMClient, DEFAULT_MODEL
 from . import config as app_config
+from . import shortcuts as sc
 from . import __version__
 from .updater import (
     check_latest, RELEASE_URL, download_update, open_in_file_manager,
@@ -485,7 +486,8 @@ class App:
 
         self.root.after(120, self._poll_jobs)
         self.root.after(1000, self._heartbeat_tick)
-        self.root.bind("<Control-Return>", lambda e: self.do_translate_now())
+        self._bound_shortcuts: list[str] = []
+        self._apply_shortcuts()
         # mainloop 第一次 tick 后再启 watchdog（避免 import/测试期线程残留）
         self.root.after(50, self._start_watchdog)
         # 启动 2.5s 后查更新（后台线程，失败静默——私有仓/无网络不打扰）
@@ -1231,7 +1233,9 @@ class App:
         dlg = tk.Toplevel(self.root)
         dlg.title("设置")
         dlg.configure(bg=C_PAGE)
-        dlg.geometry("560x620")
+        dlg_w = 580
+        dlg_h = min(900, max(620, int(self.root.winfo_screenheight() * 0.84)))
+        dlg.geometry(f"{dlg_w}x{dlg_h}")
         dlg.resizable(False, False)
         try:
             dlg.grab_set()
@@ -1339,12 +1343,150 @@ class App:
               _FONTS.f["sub"], on_click=self._save_amazon_proxy,
               padx=12, pady=5).widget.pack(side="left", padx=(8, 0))
 
+        # ---- 快捷键（v2.12.46：录制式自定义，存 config.json，即时生效） ----
+        tk.Frame(card, bg=C_CARD, height=14).pack(fill="x")
+        tk.Label(card, text="快捷键", bg=C_CARD, fg=C_TEXT,
+                 font=_FONTS.f["ui"]).pack(anchor="w")
+        tk.Label(
+            card,
+            text="点「录制」后按下想要的组合键即可改键；「清除」= 禁用；"
+                 "修改立即生效，无需重启。系统保留键与基础编辑键（复制/粘贴等）不可占用。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=500, justify="left",
+        ).pack(anchor="w", pady=(2, 4))
+        sc_bar = tk.Frame(card, bg=C_CARD)
+        sc_bar.pack(fill="x")
+        self._sc_hint = tk.Label(
+            sc_bar, text="", bg=C_CARD, fg=C_SUCCESS, font=_FONTS.f["sub"],
+        )
+        self._sc_hint.pack(side="left")
+        Pill(sc_bar, "恢复默认", C_BORDER, C_TEXT,
+             _FONTS.f["sub"], on_click=self._reset_shortcuts,
+             padx=10, pady=3).widget.pack(side="right")
+
+        sc_frame = tk.Frame(card, bg=C_CARD)
+        sc_frame.pack(fill="both", expand=True, pady=(6, 0))
+        sc_canvas = tk.Canvas(
+            sc_frame, bg=C_CARD, highlightthickness=0,
+            height=min(260, max(160, dlg_h - 620)),
+        )
+        sc_scroll = ttk.Scrollbar(sc_frame, orient="vertical",
+                                  command=sc_canvas.yview)
+        sc_canvas.configure(yscrollcommand=sc_scroll.set)
+        sc_canvas.pack(side="left", fill="both", expand=True)
+        sc_scroll.pack(side="right", fill="y")
+        sc_inner = tk.Frame(sc_canvas, bg=C_CARD)
+        sc_canvas.create_window((0, 0), window=sc_inner, anchor="nw")
+        sc_inner.bind(
+            "<Configure>",
+            lambda e: sc_canvas.configure(scrollregion=sc_canvas.bbox("all")),
+        )
+        self._build_shortcut_rows(sc_inner)
+
         # v2.12.26：卖家精灵数据词开关与账号配置已随在线功能一并移除
         self._settings_hint = tk.Label(
             card, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
             anchor="w", wraplength=480, justify="left",
         )
         self._settings_hint.pack(fill="x", pady=(6, 0))
+
+    # -------------------- 快捷键设置（v2.12.46） --------------------
+
+    def _build_shortcut_rows(self, parent):
+        self._sc_key_labels = {}
+        for action, label, _default in sc.ACTIONS:
+            row = tk.Frame(parent, bg=C_CARD)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=label, bg=C_CARD, fg=C_TEXT,
+                     font=_FONTS.f["ui"], anchor="w", width=18).pack(side="left")
+            key_lbl = tk.Label(
+                row, text="", bg="#eef3ff", fg=C_BRAND,
+                font=_FONTS.f["sub"], anchor="center", width=16,
+            )
+            key_lbl.pack(side="left", padx=(0, 8))
+            self._sc_key_labels[action] = key_lbl
+            Pill(row, "录制", C_BRAND, "#ffffff", _FONTS.f["sub"],
+                 on_click=lambda a=action: self._record_shortcut(a),
+                 padx=10, pady=3).widget.pack(side="left", padx=(0, 6))
+            Pill(row, "清除", C_BORDER, C_TEXT, _FONTS.f["sub"],
+                 on_click=lambda a=action: self._set_one_shortcut(a, ""),
+                 padx=10, pady=3).widget.pack(side="left")
+        self._refresh_shortcut_rows()
+
+    def _refresh_shortcut_rows(self):
+        cfg = app_config.get_shortcuts()
+        for action, key_lbl in getattr(self, "_sc_key_labels", {}).items():
+            try:
+                key_lbl.configure(text=sc.format_spec(cfg.get(action, "")))
+            except Exception:
+                pass
+
+    def _set_one_shortcut(self, action: str, spec: str) -> bool:
+        if action not in sc.ACTION_IDS:
+            return False
+        cfg = app_config.get_shortcuts()
+        spec = sc.normalize_spec(spec)
+        if spec:
+            conflict = sc.find_conflict(spec, cfg, exclude_action=action)
+            if conflict:
+                label = next((l for a, l, _ in sc.ACTIONS if a == conflict), conflict)
+                self._sc_hint.configure(
+                    text=f"与「{label}」冲突：{sc.format_spec(spec)}", fg="#c0392b")
+                return False
+        cfg[action] = spec
+        app_config.set_shortcuts(cfg)
+        self._apply_shortcuts()
+        self._refresh_shortcut_rows()
+        label = next((l for a, l, _ in sc.ACTIONS if a == action), action)
+        self._sc_hint.configure(
+            text=f"已生效：{label} → {sc.format_spec(spec)}"
+            if spec else f"已禁用：{label}", fg=C_SUCCESS)
+        return True
+
+    def _reset_shortcuts(self):
+        app_config.reset_shortcuts()
+        self._apply_shortcuts()
+        self._refresh_shortcut_rows()
+        self._sc_hint.configure(text="已恢复全部默认快捷键", fg=C_SUCCESS)
+
+    def _record_shortcut(self, action: str):
+        """录制式改键：模态小窗捕获下一次按键，按平台解析后保存。"""
+        label = next((l for a, l, _ in sc.ACTIONS if a == action), action)
+        rec = tk.Toplevel(self.root)
+        rec.title("录制快捷键")
+        rec.configure(bg=C_CARD)
+        rec.geometry("340x130")
+        rec.resizable(False, False)
+        try:
+            rec.grab_set()
+        except Exception:
+            pass
+        tip = tk.Label(
+            rec, text=f"「{label}」：请按下新组合键…",
+            bg=C_CARD, fg=C_TEXT, font=_FONTS.f["ui"],
+            wraplength=310, justify="center",
+        )
+        tip.pack(fill="x", pady=(16, 4))
+        hint = tk.Label(rec, text="Esc 也可直接设为快捷键；放弃请点「取消」",
+                        bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"])
+        hint.pack()
+        Pill(rec, "取消", C_BORDER, C_TEXT, _FONTS.f["sub"],
+             on_click=rec.destroy, padx=14, pady=4).widget.pack(pady=(10, 0))
+
+        def on_key(e):
+            spec = sc.parse_event(e.keysym, e.state)
+            if not spec:
+                tip.configure(text="该按键不可用（系统保留 / 会干扰输入），请重按",
+                              fg="#c0392b")
+                return
+            ok = self._set_one_shortcut(action, spec)
+            if ok:
+                rec.destroy()
+            else:
+                tip.configure(text=hint.cget("text"), fg=C_TEXT)
+
+        rec.bind("<KeyPress>", on_key)
+        rec.focus_set()
 
     def _save_amazon_proxy(self):
         """保存 Amazon 抓取代理并立即对真实内核生效。"""
@@ -1682,6 +1824,52 @@ class App:
         self._on_input_focus_out()
         self._flash_status("已清空")
 
+    # -------------------- 自定义快捷键（v2.12.46） --------------------
+
+    def _shortcut_handlers(self) -> dict:
+        return {
+            "translate": lambda e=None: self.do_translate_now(),
+            "copy_output": lambda e=None: self.copy_output(),
+            "copy_keywords": lambda e=None: self._copy_all_keywords(),
+            "clear": lambda e=None: self.clear_all(),
+            "cancel": lambda e=None: self._cancel_current_job(),
+            "focus_input": lambda e=None: self._focus_input(),
+            "settings": lambda e=None: self._open_settings(),
+        }
+
+    def _focus_input(self):
+        """聚焦输入框（占位符状态顺带切回可输入态）。"""
+        txt = self.input_text
+        if getattr(txt, "_placeholder_on", False):
+            txt._placeholder_on = False
+            txt.delete("1.0", "end")
+            txt.configure(fg=C_TEXT)
+        txt.focus_set()
+        try:
+            txt.see("end")
+        except Exception:
+            pass
+
+    def _apply_shortcuts(self):
+        """按 config.json 注册全局快捷键；先解绑旧键位，改完即时生效。"""
+        for seq in getattr(self, "_bound_shortcuts", []):
+            try:
+                self.root.unbind(seq)
+            except Exception:
+                pass
+        self._bound_shortcuts = []
+        handlers = self._shortcut_handlers()
+        cfg = app_config.get_shortcuts()
+        for action, seq in cfg.items():
+            tk_seq = sc.spec_to_tk(seq)
+            if not tk_seq or action not in handlers:
+                continue
+            try:
+                self.root.bind(tk_seq, handlers[action])
+                self._bound_shortcuts.append(tk_seq)
+            except Exception:
+                pass
+
     # -------------------- 产品理解卡（竖列：图片在顶，胶囊顺下来） --------------------
     def _render_understanding(self, und: dict, product_info: str = "",
                               image_url: str = "", dimensions: str = "",
@@ -1861,22 +2049,44 @@ class App:
         if intro_text:
             field_row("产品介绍", intro_text, C_UND_ACC)
 
-        # v2.12.42：变体明细独立整行卡片——逐条列出「共几个变体 + 每个是什么/多少钱」
-        # 用户反馈：一句「N 种：…」摘要看不出有几个变体、每个变体是什么。
+        # v2.12.42：变体明细独立整行卡片——「共几个变体 + 每个是什么/多少钱」
+        # v2.12.46：竖排改横排胶囊，一行放得下就并排，超宽自动折到下一行。
         var = extras.get("variants") or {}
         if var.get("count"):
             vz = extras.get("variants_zh") or {}
             dim_name = str(var.get("dim") or "").strip()
             items = var.get("items") or []
-            lines = [f"共 {var['count']} 个变体" + (f"（{dim_name}）" if dim_name else "")]
+            vcard = self._und_mini_card(body)
+            Pill(vcard, "变体规格", C_UND_ACC, "#ffffff", _FONTS.f["chip"],
+                 padx=5, pady=1).widget.pack(side="top", anchor="w")
+            summary = f"共 {var['count']} 个变体" + (f"（{dim_name}）" if dim_name else "")
+            self._plain_text(vcard, summary, wrap_px=inner_w - 24,
+                             pady=(6, 0), side="top")
+            chip_font = _FONTS.f["chip"]
+            max_w = max(240, inner_w - 24)
+            chip_row = tk.Frame(vcard, bg=C_CARD)
+            chip_row.pack(side="top", anchor="w", fill="x", pady=(6, 0))
+            used = 0
             for i, it in enumerate(items, 1):
                 name = vz.get(str(it.get("name"))) or str(it.get("name") or "").strip()
                 price = self._only_number(it.get("price"))
                 seg = f"{i}. {name}"
                 if price:
                     seg += f"  ${price}"
-                lines.append(seg)
-            field_row("变体规格", "\n".join(lines), C_UND_ACC)
+                cw = chip_font.measure(seg) + 18
+                if used and used + cw > max_w:
+                    chip_row = tk.Frame(vcard, bg=C_CARD)
+                    chip_row.pack(side="top", anchor="w", fill="x")
+                    used = 0
+                chip = tk.Label(chip_row, text=seg, bg="#eef3ff", fg=C_BRAND,
+                                font=chip_font, padx=8, pady=2, cursor="hand2")
+                chip.pack(side="left", padx=(0, 6), pady=(0, 4))
+                chip.bind("<Button-1>", lambda e, s=seg: self._copy_to_clipboard(s))
+                try:
+                    chip.bind("<MouseWheel>", self._und_wheel, add="+")
+                except Exception:
+                    pass
+                used += cw + 6
 
         # v2.12.42：已移除「数据说明」降级提示行（用户要求不显示）。
 

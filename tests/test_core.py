@@ -20,6 +20,7 @@ from amazon_translator.amazon_scraper import (
 )
 from amazon_translator.webview_fetcher import _is_product_url
 from amazon_translator.keywords import extract_keywords_tiered, is_verbatim
+from amazon_translator import shortcuts as sc
 
 
 # ---------------- LLM JSON 解析 ----------------
@@ -641,3 +642,60 @@ def test_is_product_url_only_matches_dp():
     assert _is_product_url("https://www.amazon.com/gp/product/B0HVBXBB52")
     assert not _is_product_url("https://www.amazon.com/s?k=spring+clips")
     assert not _is_product_url("https://www.amazon.com/")
+
+
+# ---------------- v2.12.46 自定义快捷键 ----------------
+
+def test_shortcut_spec_normalize_and_reserved():
+    assert sc.normalize_spec("Mod+Shift+C") == "mod+shift+c"
+    assert sc.normalize_spec("shift+mod+c") == "mod+shift+c"
+    assert sc.normalize_spec("escape") == "escape"
+    assert sc.normalize_spec("f5") == "f5"
+    # 无修饰键的普通字母 / 系统保留 / 基础编辑键一律拒绝
+    assert sc.normalize_spec("c") == ""
+    assert sc.normalize_spec("mod+q") == ""
+    assert sc.normalize_spec("mod+v") == ""
+    assert sc.normalize_spec("mod+c") == ""
+    assert sc.normalize_spec("mod+shift+z") == ""
+    assert sc.normalize_spec("mod+???") == ""
+
+
+def test_shortcut_platform_mapping_and_display():
+    # Tk 实测：字母必须大写，命名键首字母大写，标点全小写
+    assert sc.spec_to_tk("mod+shift+c", "darwin") == "<Command-Shift-C>"
+    assert sc.spec_to_tk("mod+shift+c", "win32") == "<Control-Shift-C>"
+    assert sc.spec_to_tk("mod+comma", "darwin") == "<Command-comma>"
+    assert sc.spec_to_tk("escape", "darwin") == "<Escape>"
+    assert sc.spec_to_tk("f5", "darwin") == "<F5>"
+    assert sc.spec_to_tk("") == ""
+    assert sc.format_spec("mod+shift+c", "darwin") == "⌘⇧C"
+    assert sc.format_spec("mod+shift+c", "win32") == "Ctrl+Shift+C"
+    assert sc.format_spec("mod+comma", "darwin") == "⌘,"
+    assert sc.format_spec("", "darwin") == "未设置"
+
+
+def test_shortcut_parse_event_macos_and_windows():
+    # macOS Aqua 实测 state：Command=0x8, Shift=0x1, Control=0x4, Option=0x20000
+    assert sc.parse_event("C", 0x9, "darwin") == "mod+shift+c"
+    assert sc.parse_event("Escape", 0x0, "darwin") == "escape"
+    assert sc.parse_event("comma", 0x9, "darwin") == "mod+shift+comma"
+    assert sc.parse_event("Shift_L", 0x1, "darwin") == ""
+    # Windows：Control=0x4, Alt=0x8, Shift=0x1
+    assert sc.parse_event("C", 0x5, "win32") == "mod+shift+c"
+    assert sc.parse_event("c", 0x4, "win32") == ""  # mod+c 是保留键
+    assert sc.parse_event("c", 0x6, "win32") == ""
+
+
+def test_shortcut_config_merge_and_conflict():
+    cfg = sc.normalize_shortcuts({
+        "copy_output": "mod+shift+k",   # 与 copy_keywords 默认冲突 → 后到者让位
+        "clear": "",                    # 禁用
+        "cancel": "bad+key",            # 非法 → 回落默认
+    })
+    assert cfg["translate"] == "mod+return"
+    assert cfg["copy_output"] == "mod+shift+k"
+    assert cfg["copy_keywords"] == ""
+    assert cfg["clear"] == ""
+    assert cfg["cancel"] == "escape"
+    assert sc.find_conflict("mod+shift+k", sc.DEFAULT_SHORTCUTS, "copy_output") == "copy_keywords"
+    assert sc.find_conflict("mod+shift+k", sc.DEFAULT_SHORTCUTS, "copy_keywords") == ""

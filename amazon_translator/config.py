@@ -204,3 +204,24 @@ def set_window_geometry(geometry: str):
     cfg["window_geometry"] = g
     save_config(cfg)
 
+
+# ------------------------------------------------------------- 自定义快捷键 ----
+# v2.12.46：存规范键位串（mod+shift+c 等），跨平台通用；缺省即内置默认。
+
+def get_shortcuts() -> dict:
+    from .shortcuts import normalize_shortcuts
+    return normalize_shortcuts(load_config().get("shortcuts"))
+
+
+def set_shortcuts(mapping: dict):
+    from .shortcuts import normalize_shortcuts
+    cfg = load_config()
+    cfg["shortcuts"] = normalize_shortcuts(mapping)
+    save_config(cfg)
+
+
+def reset_shortcuts():
+    cfg = load_config()
+    cfg.pop("shortcuts", None)
+    save_config(cfg)
+
