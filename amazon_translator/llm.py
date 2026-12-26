@@ -56,7 +56,10 @@ _PROMPT_TEMPLATE = (
     "    ④ 除了介绍里写的主要用途，还有什么地方也能用上它？（合理延伸的其它场景）\n"
     "    ⑤ 给卖家的建议：这个品适合什么人群/市场，选品或标题该突出什么卖点。\n"
     "    ⑥ 买家想要这个功能时，还会用什么别的词来搜它？（同义叫法/同类替代品的叫法）\n"
-    "  标题里常同时出现『商品本身』和『它适配的主产品』，必须分清——商品本体才配进精准档。\n"
+    "  标题里常同时出现『商品本身』和『它适配的主产品』，必须分清。\n"
+    "  【商品本体判定公式】把标题里 for / fits / compatible with / replacement for / 适配 之后的内容全部遮住，\n"
+    "  剩下的『这个包裹里实际发给买家的东西』才是商品本体。商品本体才配进精准档，\n"
+    "  被遮住的主产品品类/品牌、以及材质/颜色/功能/尺寸/数量，一律不许进精准档。\n"
     "  understanding 字段要把①②③④⑤都写出来（where=③、more=④、advice=⑤）。\n"
     "  intro_zh：把卖家介绍逐条翻成中文（每条一行）；没有介绍材料时给空字符串。\n"
     "  ⑦ 若【产品介绍】里附有『差评（1-3星，供改善参考）』，逐条读懂客户不满，\n"
@@ -95,72 +98,52 @@ _PROMPT_TEMPLATE = (
     "【第二步：看懂产品（服务于关键词）】\n"
     "  结合第零步的理解，确定商品本体对应的标题片段。\n\n"
 
-    "【第三步：四档关键词】\n"
-    "  - precise 精准词：**要搜到这个产品的全部相关词**——买家搜哪几个词都能命中这个品，\n"
-    "    就都列进来。**目标 4-8 条，宁全勿少**（标题短、可取片段不足时有多少取多少，\n"
-    "    绝不为凑数臆造）；每条 1-5 个单词，越短越准。\n"
-    "    取法：从标题里把能定位商品本体的片段尽量多挑几条（每条必须是标题里连续出现的原文），\n"
-    "    包括本体名词的不同叫法、关键功能/型号片段；剥掉品牌、数量词、动词、颜色、材质。\n"
-    "    例如标题「GT Knotter Fishing Bobbin Knotter Assist, Fishing Line Monofilament FG PR Knotter, "
-    "Fishings Line Winder Assist Knotting Connector Accessories」\n"
-    "    精准词应取：[\"Fishing Bobbin Knotter\", \"Knotter Assist\", \"FG PR Knotter\", "
-    "\"Line Winder Assist\", \"Knotting Connector\", \"Fishing Bobbin\"]——\n"
-    "    全部是标题原文里的连续片段，覆盖了买家能搜到这个产品的各种叫法。\n"
-    "    仍必须是标题里**连续出现**的原文（可以是某一段的子串），禁止自行组合或改写。\n"
-    "    **以下五类一律不许放进精准档**，请放到 main 或 related：\n"
-    "      a) 数量词起头：4 Pack / 12 Pack / 5 Piece ...\n"
-    "      b) 动词起头：Fits ... / Secures ... / Replace ... / Compatible with ... / For ...\n"
-    "      c) 纯品牌名：Hunter Douglas / Eclipse / Waterway / Fluval ...\n"
-    "      d) 含颜色词：Black / White / Blue / Red / Gray / Silver / Clear / Beige ...\n"
-    "      e) 含材质词：Silicone / Vinyl / Stainless Steel / Plastic / Rubber /\n"
-    "         Aluminum / Brass / Nylon ...\n"
-    "  - main 主宽词：**同品类 / 同类品的宽泛词**——这个商品所属品类的叫法、\n"
-    "    它适配的主产品、材质/颜色的连续片段，以及被精准档剥出来的长片段。\n"
-    "    **上面 a-e 里的品牌、材质、颜色片段放这里**。2-4 条。\n"
-    "    **禁止把纯数量/规格词（3 PCS、4 Pack、12 Count、1.27in）放进 main——\n"
-    "    那些属于 related**。例：Sharps Tongs 的 main 应是 \"Sharps Tongs\"\n"
-    "    \"Sharps Container\" 这类品类词，而不是 \"3 PCS\"。\n"
-    "  - related 相关词：标题里其余买家会搜的连续片段\n"
-    "    （型号/数量/规格/特征/适配范围/用途片段）。2-4 条。\n"
-    "    上面的数量词（3 PCS / 4 Pack）和动词片段（Fits ... / Safe pickup tool ...）放这里。\n"
-    "  - similar 同功能词：你在第零步读懂了这个产品——买家想买**同样功能**的东西时，\n"
-    "    除了标题里的叫法还会搜什么？给出同义叫法、同类替代品的叫法。\n"
-    "    **2-4 条，每条 1-4 个英文单词，常见电商搜索叫法**；尽量给满 2 条以上，\n"
-    "    覆盖不同叫法角度（功能角度 + 场景角度）。\n"
-    "    这档允许不在标题里（读懂产品才想得出来），但必须是对口的真实搜索词，不许生造。\n"
-    "    例：汽车杯托 Cup Holder 的买家也会搜 \"Car Cup Holder\" \"Drink Holder\"\n"
-    "    \"Beverage Holder\" \"Cup Mount\"；百叶窗倾斜杆端盖的买家也会搜\n"
-    "    \"Shutter Repair Kit\" \"Tilt Rod Clips\"。\n\n"
+    "【第三步：四档关键词（各档职责严格分开，宁精勿滥）】\n"
+    "  - precise 精准词：**只放商品本体的最短完整叫法，1-3 条，每条 2-4 个单词**。\n"
+    "    判定：问自己「买家要买到这个包裹里的东西，最直接的搜索词是什么？」\n"
+    "    例如商品是端盖 → \"Tilt Bar End Caps\"；商品是水阀钥匙 → \"Water Valve Key\"。\n"
+    "    必须是标题里连续出现的原文，且每一条都能单独定位这个商品本体。\n"
+    "    **以下六类一律禁止进精准档**（放 main 或 related）：\n"
+    "      a) 数量/尺寸/型号：4 Pack / 3 Inch / 1-1/2 Inch / 602-9111\n"
+    "      b) 动词短语：Fits ... / Secures ... / Replace ... / For ...\n"
+    "      c) 适配主产品的品牌或品类：Hunter Douglas / Viega Vanguard / Fluval 07 Series /\n"
+    "         Aquarium Canister Filters / Waterway Pool and Spa Filters\n"
+    "      d) 颜色/材质/工艺：Black / Red / Vinyl / Stainless Steel / Anodized aluminum / Plastic\n"
+    "      e) 属性/功能/状态：Rust-Resistant / Debris Cleanup / Magnetic Mounting /\n"
+    "         Fixed Handle / Forged steel core / Ergonomic red grip\n"
+    "      f) 不能单独定位商品的零件泛词：T-Handle / Depth Guides / Storage Case /\n"
+    "         Roller / Cap / Key（单独出现时）\n"
+    "  - main 主宽词：**2-4 条，这个商品所属的品类大词 + 它适配的主产品品类/品牌**。\n"
+    "    必须是标题连续原文，2-5 个词。例如 \"Plantation Shutter Tilt Bar End Caps\"\n"
+    "    \"External Aquarium Canister Filters\" \"Hunter Douglas\" \"Fluval 07 Series\"。\n"
+    "    禁止把纯数量/尺寸/颜色/材质单词（4 Pack / Green / Stainless Steel）放进 main。\n"
+    "  - related 相关词：**2-4 条，标题里其余买家会用来筛选的连续原文**：\n"
+    "    型号、数量、尺寸、颜色、材质、适配范围、功能特征、动词短语。\n"
+    "    例如 \"602-9111\" \"4 Pack\" \"1.27in\" \"Replacement Parts\" \"Secures Control Rods\"。\n"
+    "  - similar 同功能词：**2-4 条，真实买家同义叫法/同类替代品叫法**，允许不在标题里，\n"
+    "    每条 1-4 个英文单词，覆盖「功能角度」和「场景角度」。必须是电商里真有人搜的词，\n"
+    "    不许给 \"Viega Accessories\" \"T-Handle Tool\" 这种泛到没意义的组合。\n\n"
 
-    "【硬约束 — 必须遵守】\n"
+    "【硬约束 — 逐条自检】\n"
     "  1. 翻译：每个字段都要翻译出来（尺寸/型号/颜色/品牌），不能丢。\n"
     "  2. **precise/main/related 的每一条关键词都必须是标题里的连续原文**——最高优先级，违反即作废；similar 不受此限。\n"
-    "  3. 精准档 = 商品本体对应的连续片段，不放适配主产品的品牌，也不放颜色和材质词。\n"
-    "  4. 精准档不能为空——每条标题一定至少有 1 段能定位这个品的原文。\n"
-    "  4b. **main/related/similar 每档也必须至少 1 条，绝不能空档**——没有现成片段就\n"
-    "    从标题里挑最接近的连续片段补上（related/similar 实在没有才允许只有 1 条）。\n"
-    "  5. 四档不重复、不生造、precise/main/related 不跨词拼接。\n"
+    "  3. **precise 只有 1-3 条，且每条都必须是商品本体最短完整叫法**；\n"
+    "     逐条对照上面 a-f 六类禁令，命中任何一类就挪到 main 或 related，不许留在 precise。\n"
+    "  4. **四档每档至少 1 条，且四档之间不允许重复同一条关键词**。\n"
+    "  5. 不生造、不跨词拼接；precise/main/related 不得改写标题词序。\n"
     "  6. **kw_zh 字段**：给四档每一条关键词配中文翻译，键=关键词英文原文，值=简短中文\n"
     "    （2-10 字，电商叫法）。品牌翻中文（如 \"Hunter Douglas\": \"亨特道格拉斯百叶窗\"），型号保留英文。\n"
     "    必须覆盖四档所有关键词，一个都不能漏。\n"
     "  7. **译文分段完整性**：标题按逗号/斜杠分成几段，译文就必须有几段——\n"
     "    每段都要翻，不许合并、不许省略、不许只译开头几段。\n\n"
 
-    "【示例1】百叶窗端盖（注意：Vinyl Repair Kit 照抄，绝不写成 Vinyl Shutter Repair Kit）\n"
+    "【示例1】百叶窗端盖（商品本体=端盖；Hunter Douglas 与 Breezeway Slider Bar 是适配对象）\n"
     "标题：Plantation Shutter Tilt Bar End Caps for Hunter Douglas, 4 Pack Vinyl Repair Kit, Fits Breezeway Slider Bar, Secures Control Rods, Connector Replacement, Durable Plastic, DIY Hardware Set\n"
-    '输出：{{"translation":"亨特道格拉斯百叶窗倾斜杆端盖，4个装乙烯基维修套件，适配Breezeway滑动杆，固定控制杆，连接件替换，耐用塑料，DIY五金套装","understanding":{{"what":"百叶窗倾斜杆端盖（塑料配件）","use":"卡在百叶窗活动倾斜杆两端，固定并连接控制杆","where":"装在室内百叶窗（Plantation/Hunter Douglas）的活动倾斜杆端部，用于窗户遮阳调节场景","size":"约7/16英寸宽×1/2英寸高（约1.1×1.3厘米，端盖尺寸）","more":"也可用于 PVC/木质百叶窗、垂直帘的倾斜杆维修，或 DIY 家居窗帘杆固定改造","advice":"适合窗饰配件卖家与家装维修人群，标题突出适配型号、尺寸（7/16英寸）和免工具安装","alt":"倾斜杆夹、百叶窗杆帽、百叶窗连接扣","intro_zh":"· 塑料端盖，免工具安装，卡入即固定\n· 适配亨特道格拉斯等主流百叶窗型号"}},"product_type":"百叶窗倾斜杆端盖（配件），固定百叶窗活动杆用","precise":["Tilt Bar End Caps","Shutter Tilt Bar","Plantation Shutter Tilt Bar","Tilt Bar","Control Rods"],"main":["Plantation Shutter Tilt Bar End Caps","Vinyl Repair Kit","Breezeway Slider Bar","Hunter Douglas"],"related":["Connector Replacement","Secures Control Rods","4 Pack"],"similar":["Shutter Repair Kit","Tilt Rod Clips","Blinds End Caps"],"kw_zh":{{"Plantation Shutter Tilt Bar":"百叶窗倾斜杆","Tilt Bar":"倾斜杆","Control Rods":"控制杆","Tilt Bar End Caps":"倾斜杆端盖","Shutter Tilt Bar":"百叶窗倾斜杆","Plantation Shutter Tilt Bar End Caps":"百叶窗倾斜杆端盖","Vinyl Repair Kit":"乙烯基维修套件","Breezeway Slider Bar":"滑动杆","Hunter Douglas":"亨特道格拉斯百叶窗","Connector Replacement":"连接件替换","Secures Control Rods":"固定控制杆","4 Pack":"4件装","Shutter Repair Kit":"百叶窗维修套件","Tilt Rod Clips":"倾斜杆夹子","Blinds End Caps":"百叶窗端盖"}}}}\n\n\n'
+    '输出：{{"translation":"亨特道格拉斯百叶窗倾斜杆端盖，4个装乙烯基维修套件，适配Breezeway滑动杆，固定控制杆，连接件替换，耐用塑料，DIY五金套装","understanding":{{"what":"百叶窗倾斜杆端盖（塑料配件）","use":"卡在百叶窗活动倾斜杆两端，固定并连接控制杆","where":"装在室内百叶窗（Plantation/Hunter Douglas）的活动倾斜杆端部，用于窗户遮阳调节场景","size":"约7/16英寸宽×1/2英寸高（约1.1×1.3厘米，端盖尺寸）","more":"也可用于 PVC/木质百叶窗、垂直帘的倾斜杆维修，或 DIY 家居窗帘杆固定改造","advice":"适合窗饰配件卖家与家装维修人群，标题突出适配型号、尺寸（7/16英寸）和免工具安装","alt":"倾斜杆夹、百叶窗杆帽、百叶窗连接扣","intro_zh":"· 塑料端盖，免工具安装，卡入即固定\\n· 适配亨特道格拉斯等主流百叶窗型号"}},"product_type":"百叶窗倾斜杆端盖（配件），固定百叶窗活动杆用","precise":["Tilt Bar End Caps","Shutter Tilt Bar End Caps"],"main":["Plantation Shutter Tilt Bar End Caps","Hunter Douglas","Breezeway Slider Bar"],"related":["4 Pack","Vinyl","Plastic","Connector Replacement","Secures Control Rods"],"similar":["Shutter Repair Kit","Tilt Rod Clips","Blinds End Caps"],"kw_zh":{{"Tilt Bar End Caps":"倾斜杆端盖","Shutter Tilt Bar End Caps":"百叶窗倾斜杆端盖","Plantation Shutter Tilt Bar End Caps":"百叶窗倾斜杆端盖","Hunter Douglas":"亨特道格拉斯百叶窗","Breezeway Slider Bar":"Breezeway滑动杆","4 Pack":"4件装","Vinyl":"乙烯基","Plastic":"塑料","Connector Replacement":"连接件替换","Secures Control Rods":"固定控制杆","Shutter Repair Kit":"百叶窗维修套件","Tilt Rod Clips":"倾斜杆夹子","Blinds End Caps":"百叶窗端盖"}}}}\n\n\n'
 
-    "【示例2】过滤器喷嘴（商品是喷嘴，Fluval 是适配主产品品牌）\n"
+    "【示例2】过滤器喷嘴（商品本体=出水喷嘴；Fluval 与滤桶是适配主产品）\n"
     "标题：Replacement Output Nozzle for Fluval 07 Series External Aquarium Canister Filters Assembly for Fluval 107/207/307/407 Replacement Parts\n"
-    '输出：{{"translation":"富华07系列外置水族箱滤桶替换出水喷嘴组件，适用于富华107/207/307/407替换部件","understanding":{{"what":"鱼缸过滤器出水喷嘴（替换配件）","use":"装在富华外置滤桶出水口，引导水流/接管","where":"用在富华 07 系列外置水族箱滤桶的出水端，鱼缸水循环过滤场景","size":"未见标注具体尺寸","more":"可延伸至其它品牌同口径滤桶、小型鱼缸水泵出水管、龟缸过滤出水改造","advice":"适合水族配件卖家，标题突出适配型号（107/207/307/407）、口径与直通水流设计","alt":"滤桶出水口、鱼缸过滤器水管接头","intro_zh":"· 替换富华 07 系列滤桶出水喷嘴\n· 直通水流设计，安装即用"}},"product_type":"过滤器替换出水喷嘴（配件），装在滤桶出水口","precise":["Output Nozzle","Replacement Output Nozzle","Nozzle","Filters Assembly","Aquarium Canister Filters"],"main":["Replacement Output Nozzle","External Aquarium Canister Filters","Fluval 07 Series"],"related":["Replacement Parts","Fluval 107/207/307/407"],"similar":["Canister Filter Nozzle","Aquarium Filter Parts","Filter Output Parts"],"kw_zh":{{"Nozzle":"喷嘴","Filters Assembly":"过滤器组件","Aquarium Canister Filters":"水族箱滤桶","Output Nozzle":"出水喷嘴","Replacement Output Nozzle":"替换出水喷嘴","External Aquarium Canister Filters":"外置水族箱滤桶","Fluval 07 Series":"富华07系列","Replacement Parts":"替换配件","Fluval 107/207/307/407":"适用富华107/207/307/407","Canister Filter Nozzle":"滤桶喷嘴","Aquarium Filter Parts":"水族箱滤器配件","Filter Output Parts":"过滤器出水配件"}}}}\n\n\n'
-
-    "【示例3】百叶窗连接件\n"
-    "标题：Shutter Clips for Vinyl Shutter Repair Parts Connectors-Cufflinks,12 Pack Shutter Rear Tilt Bar Connectors Replacement for Blinds Hunter Douglas/Eclipse, Window Shutter Repair Kit(1558 Rear Connector)\n"
-    '输出：{{"translation":"百叶窗夹子，用于乙烯基百叶窗维修配件连接件-袖扣式，12件装百叶窗后倾斜杆连接件，替换亨特道格拉斯/伊克利普斯百叶窗，窗户百叶窗维修套件（1558后连接件）","understanding":{{"what":"百叶窗倾斜杆连接件（袖扣式夹子）","use":"夹住百叶窗背面倾斜杆并连接旋转杆，替代老化原厂连接件","where":"装在百叶窗背面倾斜杆上，配合 Hunter Douglas/Eclipse 百叶窗的拉绳与翻转机构使用","size":"未见标注具体尺寸","more":"可用于各式水平百叶窗、竹木百叶帘的倾斜杆修复，或窗帘改装中的连杆固定","advice":"适合窗饰维修配件卖家，标题突出兼容品牌、1558 型号与 12 件装性价比","alt":"百叶窗杆夹、百叶窗维修扣、倾斜杆固定卡","intro_zh":"· 袖扣式连接件 12 件装\n· 兼容亨特道格拉斯/伊克利普斯百叶窗"}},"product_type":"百叶窗后倾斜杆连接件（配件），替代原厂连接袖扣","precise":["Tilt Bar Connectors","Shutter Clips","Shutter Rear Tilt Bar Connectors","Rear Connector","Shutter Repair Parts"],"main":["Shutter Rear Tilt Bar Connectors","Vinyl Shutter Repair Parts","Window Shutter Repair Kit","Hunter Douglas/Eclipse"],"related":["12 Pack","1558 Rear Connector"],"similar":["Shutter Repair Clips","Blinds Connector","Tilt Bar Repair Parts"],"kw_zh":{{"Shutter Rear Tilt Bar Connectors":"百叶窗后倾斜杆连接件","Rear Connector":"后连接件","Shutter Repair Parts":"百叶窗维修配件","Tilt Bar Connectors":"倾斜杆连接件","Shutter Clips":"百叶窗夹子","Shutter Rear Tilt Bar Connectors":"百叶窗后倾斜杆连接件","Vinyl Shutter Repair Parts":"乙烯基百叶窗维修配件","Window Shutter Repair Kit":"百叶窗维修套件","Hunter Douglas/Eclipse":"亨特道格拉斯/伊克利普斯百叶窗","12 Pack":"12件装","1558 Rear Connector":"1558后连接件","Shutter Repair Clips":"百叶窗维修夹","Blinds Connector":"百叶窗连接件","Tilt Bar Repair Parts":"倾斜杆维修配件"}}}}\n\n\n'
-
-    "【示例4】热水浴缸排水阀盖（商品是阀盖，Waterway 是适配主产品）\n"
-    "标题：1.27in Hot Tub Drain Valves Cap Only fit for Waterway Pool and Spa Filters 602-9111 Black Drain Fill Valve Replace Waterway Drain Valve Replacement Parts\n"
-    '输出：{{"translation":"1.27英寸热水浴缸排水阀盖，仅适用于沃特威泳池和水疗过滤器602-9111，黑色排水填充阀，更换沃特威排水阀配件","understanding":{{"what":"浴缸/泳池排水阀盖（1.27英寸）","use":"拧在浴缸排水注水阀上，防漏并保护阀芯","where":"用在热水浴缸/泳池水疗过滤器的排水注水阀口（Waterway 602-9111），泡池排水场景","size":"1.27英寸口径（约3.2厘米）","more":"也可用于同规格泳池设备排水口、按摩浴缸放水阀更换，或 spa 过滤系统维护","advice":"适合泳池水疗配件卖家，标题突出 1.27 英寸口径、适配型号与防漏密封卖点","alt":"浴缸排水口盖、水疗池放水阀盖、泳池过滤器排水盖","intro_zh":"· 适配沃特威 602-9111 排水注水阀\n· 防漏密封，黑色耐用材质"}},"product_type":"热水浴缸排水阀盖（配件），拧在排水/注水阀上","precise":["Drain Valves Cap","Hot Tub Drain Valves Cap","Drain Fill Valve","Drain Valve","602-9111"],"main":["Hot Tub Drain Valves Cap","Waterway Pool and Spa Filters","Waterway Drain Valve"],"related":["Drain Fill Valve","Replacement Parts","602-9111"],"similar":["Hot Tub Drain Cap","Spa Drain Valve Cap","Pool Filter Drain Cap"],"kw_zh":{{"Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Drain Fill Valve":"排水填充阀","602-9111":"型号602-9111","Drain Valves Cap":"排水阀盖","Hot Tub Drain Valves Cap":"热水浴缸排水阀盖","Waterway Pool and Spa Filters":"沃特威泳池水疗过滤器","Waterway Drain Valve":"沃特威排水阀","Drain Fill Valve":"排水填充阀","Replacement Parts":"替换配件","602-9111":"型号 602-9111","Hot Tub Drain Cap":"浴缸排水盖","Spa Drain Valve Cap":"水疗排水阀盖","Pool Filter Drain Cap":"泳池滤器排水盖"}}}}\n\n\n'
+    '输出：{{"translation":"富华07系列外置水族箱滤桶替换出水喷嘴组件，适用于富华107/207/307/407替换部件","understanding":{{"what":"鱼缸过滤器出水喷嘴（替换配件）","use":"装在富华外置滤桶出水口，引导水流/接管","where":"用在富华 07 系列外置水族箱滤桶的出水端，鱼缸水循环过滤场景","size":"未见标注具体尺寸","more":"可延伸至其它品牌同口径滤桶、小型鱼缸水泵出水管、龟缸过滤出水改造","advice":"适合水族配件卖家，标题突出适配型号（107/207/307/407）、口径与直通水流设计","alt":"滤桶出水口、鱼缸过滤器水管接头","intro_zh":"· 替换富华 07 系列滤桶出水喷嘴\\n· 直通水流设计，安装即用"}},"product_type":"过滤器替换出水喷嘴（配件），装在滤桶出水口","precise":["Output Nozzle","Replacement Output Nozzle"],"main":["External Aquarium Canister Filters","Fluval 07 Series"],"related":["Fluval 107/207/307/407","Filters Assembly","Replacement Parts"],"similar":["Canister Filter Nozzle","Aquarium Filter Parts","Filter Output Parts"],"kw_zh":{{"Output Nozzle":"出水喷嘴","Replacement Output Nozzle":"替换出水喷嘴","External Aquarium Canister Filters":"外置水族箱滤桶","Fluval 07 Series":"富华07系列","Fluval 107/207/307/407":"适用富华107/207/307/407","Filters Assembly":"过滤器组件","Replacement Parts":"替换配件","Canister Filter Nozzle":"滤桶喷嘴","Aquarium Filter Parts":"水族箱滤器配件","Filter Output Parts":"过滤器出水配件"}}}}\n\n\n'
 
     "现在处理这条标题：\n\n"
     "{title}\n"
@@ -266,9 +249,10 @@ class LLMClient:
         self.timeout = timeout
         # v2.12.36：流式总时长上限。流式只约束相邻两片间隔（self.timeout），
         # 若模型一片一片慢慢挤，总时长可以拖几分钟而任何超时都不触发
-        # （18:09 实测：译文卡 4 分钟无任何报错日志）。60s 内没出完整结果
-        # 就按超时处理 → 触发降级/离线兜底。
-        self.total_timeout = 60.0
+        # （18:09 实测：译文卡 4 分钟无任何报错日志）。
+        # v2.12.47：4.7-FlashX 输出完整 JSON（翻译+理解+四档词+kw_zh）实测 55.8s，
+        # 60s 余量过小易误判超时而降级到 4.0 老模型 → 放宽到 90s。
+        self.total_timeout = 90.0
 
     # ------------------------------------------------------------------
     def translate_and_keywords(

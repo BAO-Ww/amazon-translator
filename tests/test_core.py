@@ -699,3 +699,28 @@ def test_shortcut_config_merge_and_conflict():
     assert cfg["cancel"] == "escape"
     assert sc.find_conflict("mod+shift+k", sc.DEFAULT_SHORTCUTS, "copy_output") == "copy_keywords"
     assert sc.find_conflict("mod+shift+k", sc.DEFAULT_SHORTCUTS, "copy_keywords") == ""
+
+
+# ---------------- v2.12.47 关键词提示词自检 ----------------
+
+def test_llm_prompt_examples_are_consistent():
+    """提示词里的示例必须自身合规：JSON 可解析、precise 1-3 条、无重复、
+    precise/main/related 全部原文连续片段、kw_zh 全覆盖。防提示词改坏带偏模型。"""
+    import json
+    from amazon_translator.llm import _PROMPT_TEMPLATE
+    blocks = _PROMPT_TEMPLATE.split("【示例")[1:]
+    assert len(blocks) >= 2
+    for b in blocks:
+        title = b.split("标题：", 1)[1].split("\n", 1)[0]
+        raw = b.split("输出：", 1)[1].split("现在处理这条标题")[0].strip()
+        obj = json.loads(raw.replace("{{", "{").replace("}}", "}"))
+        tiers = ("precise", "main", "related", "similar")
+        all_kw = [k for t in tiers for k in obj[t]]
+        assert 1 <= len(obj["precise"]) <= 3
+        assert all(obj[t] for t in tiers)
+        assert len(all_kw) == len(set(all_kw))
+        for t in tiers[:3]:
+            for kw in obj[t]:
+                assert is_verbatim(kw, title), (t, kw)
+        for kw in all_kw:
+            assert kw in obj["kw_zh"], kw
