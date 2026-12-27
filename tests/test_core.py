@@ -724,3 +724,36 @@ def test_llm_prompt_examples_are_consistent():
                 assert is_verbatim(kw, title), (t, kw)
         for kw in all_kw:
             assert kw in obj["kw_zh"], kw
+
+
+# ---------------- v2.12.48 批量链接 → Excel 行 ----------------
+
+def test_batch_parse_lines_dedupe_and_tsv():
+    from amazon_translator import batch as bm
+    lines = bm.parse_lines(
+        " https://www.amazon.com/dp/B0FNRB27V9 \n\n"
+        "B0FNRB27V9\n"
+        "https://www.amazon.com/dp/B0HVBXBB52\n"
+    )
+    assert lines == ["https://www.amazon.com/dp/B0FNRB27V9",
+                     "B0FNRB27V9", "https://www.amazon.com/dp/B0HVBXBB52"]
+    item = {
+        "title": "Ball Valve Wrench\n1-1/2 Inch",
+        "price": "12.99",
+        "dimensions": "6.18 x 2.24 in",
+        "weight": "2.39 ounces",
+        "ratings": {"avg": "4.2", "count": "49"},
+        "url": "https://www.amazon.com/dp/B0HVBXBB52",
+    }
+    row = bm.to_excel_row(item)
+    assert len(row) == 12
+    assert row[1] == "Ball Valve Wrench 1-1/2 Inch"   # 换行压平，不破 TSV
+    assert "尺寸 6.18 x 2.24 in" in row[3]
+    assert "重量 2.39 ounces" in row[3]
+    assert "评价 4.2星/49条" in row[3]
+    assert row[5] == "https://www.amazon.com/dp/B0HVBXBB52"
+    assert row[7] == "12.99"
+    assert row[8] == row[9] == row[10] == row[11] == ""  # 不臆造体量/销量/毛利
+    tsv = bm.to_tsv([item, item])
+    assert len(tsv.splitlines()) == 2
+    assert all(len(ln.split("\t")) == 12 for ln in tsv.splitlines())

@@ -28,6 +28,7 @@ from .webview_fetcher import (
 from .llm import LLMClient, DEFAULT_MODEL
 from . import config as app_config
 from . import shortcuts as sc
+from . import batch as batch_mod
 from . import __version__
 from .updater import (
     check_latest, RELEASE_URL, download_update, open_in_file_manager,
@@ -472,6 +473,7 @@ class App:
         self._watchdog_stop = threading.Event()
         self._watchdog_started = False
         self._hang_reported = False
+        self._last_fetch_bundle = None  # v2.12.48：最近一次链接抓取的完整结果快照
         self._all_keywords: list[str] = []
         self._tier_pills: dict = {}   # tier -> [Pill]（当前已布局的胶囊）
         self._tier_chips: dict = {}   # tier -> [(display, fg, kw)] 胶囊规格（reflow 两遍法用）
@@ -651,6 +653,11 @@ class App:
         )
         self._api_lbl.pack(side="right", padx=(0, 12))
         self._api_lbl.bind("<Button-1>", lambda e: self._test_connection())
+
+        # v2.12.48：批量链接入口（一次多条 /dp/ 链接 → 一键复制 Excel 行）
+        Pill(right, "批量链接", "#e9eef6", C_BRAND,
+             _FONTS.f["sub"], on_click=self._open_batch_dialog,
+             padx=12, pady=4).widget.pack(side="right", padx=(0, 6))
 
         # 设置入口（显式胶囊按钮：API Key / 字体大小都在里面）
         self._btn_settings = Pill(right, "⚙ 设置", "#e9eef6", C_BRAND,
@@ -1389,6 +1396,89 @@ class App:
             anchor="w", wraplength=480, justify="left",
         )
         self._settings_hint.pack(fill="x", pady=(6, 0))
+
+    # -------------------- 批量链接 → 表格行（v2.12.48） --------------------
+
+    def _open_batch_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("批量链接 → 表格行")
+        dlg.configure(bg=C_PAGE)
+        dlg.geometry("780x640")
+        card = _card(dlg, bd=1, padx=16, pady=16)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+
+        tk.Label(
+            card,
+            text="每行一条 Amazon 链接或 ASIN；抓完点「复制表格行」，直接粘贴进选品表 A1。"
+                 "只填抓到的确定性字段，中文名/采购/销量/毛利留空由您判断。",
+            bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+            wraplength=720, justify="left",
+        ).pack(anchor="w")
+
+        txt = tk.Text(
+            card, height=9, wrap="none", bg="#ffffff", fg=C_TEXT,
+            font=_FONTS.f["sub"], relief="solid", bd=1,
+            highlightthickness=1, highlightbackground=C_BORDER,
+            highlightcolor=C_BRAND,
+        )
+        txt.pack(fill="x", pady=(8, 0))
+
+        bar = tk.Frame(card, bg=C_CARD)
+        bar.pack(fill="x", pady=(8, 4))
+        self._batch_status = tk.Label(
+            bar, text="", bg=C_CARD, fg=C_SUB, font=_FONTS.f["sub"],
+        )
+        self._batch_status.pack(side="left")
+        Pill(bar, "复制表格行", C_BRAND, "#ffffff", _FONTS.f["sub"],
+             on_click=self._copy_batch_rows, padx=12, pady=4).widget.pack(side="right")
+        Pill(bar, "开始抓取", "#e9eef6", C_BRAND, _FONTS.f["sub"],
+             on_click=lambda: self._run_batch(txt.get("1.0", "end")),
+             padx=12, pady=4).widget.pack(side="right", padx=(0, 6))
+
+        self._batch_list = tk.Listbox(
+            card, bg="#ffffff", fg=C_TEXT, font=_FONTS.f["sub"],
+            relief="solid", bd=1, highlightthickness=0,
+        )
+        self._batch_list.pack(fill="both", expand=True, pady=(4, 0))
+        self._batch_rows = []
+
+    def _run_batch(self, text: str):
+        lines = batch_mod.parse_lines(text)
+        if not lines:
+            self._batch_status.configure(text="请先粘贴 Amazon 链接或 ASIN", fg="#c0392b")
+            return
+        self._batch_rows = []
+        self._batch_list.delete(0, "end")
+        self._batch_status.configure(text=f"共 {len(lines)} 条，抓取中…", fg=C_SUB)
+
+        def worker():
+            for idx, line in enumerate(lines, 1):
+                extras = {}
+                try:
+                    title, _info, _img, dims, price = fetch_product(
+                        line, extras_out=extras, with_reviews=False)
+                    item = {
+                        "title": title, "price": price, "dimensions": dims,
+                        "weight": extras.get("weight"),
+                        "ratings": extras.get("ratings") or {},
+                        "url": extras.get("url") or line,
+                        "asin": extract_asin(line) or str(extras.get("asin") or ""),
+                        "ok": True,
+                    }
+                except Exception as e:
+                    item = {"line": line, "ok": False,
+                            "err": f"{type(e).__name__}: {str(e)[:70]}"}
+                self._job_q.put(("batch_progress", (idx, len(lines), item)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _copy_batch_rows(self):
+        rows = [x for x in getattr(self, "_batch_rows", []) if x.get("ok")]
+        if not rows:
+            self._batch_status.configure(text="暂无可复制的抓取结果", fg="#c0392b")
+            return
+        self._copy_to_clipboard(batch_mod.to_tsv(rows),
+                                note=f"✓ 已复制 {len(rows)} 行（12 列）")
 
     # -------------------- 快捷键设置（v2.12.46） --------------------
 
@@ -2948,6 +3038,14 @@ class App:
             pass
 
     def _submit_job(self, kind: str, payload: str):
+        # v2.12.48：回填标题被二次提交翻译时，复用已抓全的完整快照，
+        # 防止退化为「只有标题、无 pinfo/extras」的通道覆盖理解卡
+        if kind == "translate" and isinstance(payload, str):
+            snap = getattr(self, "_last_fetch_bundle", None)
+            if snap and payload.strip() == str(snap[0] or "").strip():
+                payload = snap
+            else:
+                self._last_fetch_bundle = None
         if self._busy:
             return
         self._busy = True
@@ -3241,6 +3339,33 @@ class App:
             self.root.after(120, self._poll_jobs)
 
     def _handle_job(self, kind, data):
+        # v2.12.48：批量抓取进度（不进主任务状态机，独立更新弹窗）
+        if kind == "batch_progress":
+            idx, total, item = data
+            rows = getattr(self, "_batch_rows", None)
+            if rows is None:
+                return
+            rows.append(item)
+            label = (f"[{idx}/{total}] " + str(item.get("title") or "")[:56]
+                     + (f"  ${item['price']}" if item.get("price") else "")
+                     if item.get("ok") else
+                     f"[{idx}/{total}] ✗ {item.get('line','')[:40]} · {item.get('err','')}")
+            try:
+                self._batch_list.insert("end", label)
+                self._batch_list.see("end")
+                self._batch_status.configure(text=f"抓取中 {idx}/{total}…", fg=C_SUB)
+            except Exception:
+                pass
+            return
+        if kind == "batch_done":
+            rows = [x for x in data if x.get("ok")]
+            try:
+                self._batch_status.configure(
+                    text=f"完成：成功 {len(rows)}/{len(data)} 条，可点「复制表格行」",
+                    fg=C_SUCCESS)
+            except Exception:
+                pass
+            return
         # 带序号的消息先做陈旧检查：取消/新任务后旧 worker 的结果直接丢弃
         if kind in ("done_translate", "done_fetch", "error", "idle"):
             # 格式契约：带序号的消息，data 必须是 (seq, ...) 的元组。
@@ -3309,6 +3434,8 @@ class App:
             self.input_text.insert("1.0", title)
             self.input_text.configure(fg=C_TEXT)
             self._auto_last = title
+            # v2.12.48：保存完整快照，回填标题再次触发翻译时复用，绝不退化成空壳卡
+            self._last_fetch_bundle = (title, pinfo, img_url, dims, price, asin, extras)
             # fetch 已完成，释放 busy 以启动 translate（fetch 的 worker 故意不 put idle）
             self._busy = False
             self._submit_job("translate", (title, pinfo, img_url, dims, price, asin, extras))
