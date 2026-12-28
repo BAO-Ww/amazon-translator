@@ -29,6 +29,7 @@ from .llm import LLMClient, DEFAULT_MODEL
 from . import config as app_config
 from . import shortcuts as sc
 from . import batch as batch_mod
+from .tray import TrayIcon
 from . import __version__
 from .updater import (
     check_latest, RELEASE_URL, download_update, open_in_file_manager,
@@ -490,6 +491,16 @@ class App:
         self.root.after(1000, self._heartbeat_tick)
         self._bound_shortcuts: list[str] = []
         self._apply_shortcuts()
+        # v2.12.49：系统托盘（点关闭只隐藏窗口，进程留后台；托盘菜单恢复/退出）
+        self._tray = None
+        self._wake_signal = str(app_config.config_dir() / "tray_wake.signal")
+        try:  # 清理上次残留的唤醒信号，避免启动时误弹窗
+            if os.path.exists(self._wake_signal):
+                os.remove(self._wake_signal)
+        except Exception:
+            pass
+        self.root.after(120, self._start_tray)
+        self.root.after(400, self._poll_wake_signal)
         # mainloop 第一次 tick 后再启 watchdog（避免 import/测试期线程残留）
         self.root.after(50, self._start_watchdog)
         # 启动 2.5s 后查更新（后台线程，失败静默——私有仓/无网络不打扰）
@@ -548,10 +559,73 @@ class App:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    # -------------------- 后台运行 / 托盘（v2.12.49） --------------------
+    def _start_tray(self):
+        """启动时挂菜单栏/托盘图标；失败则静默降级（仍可双击 App 唤醒）。"""
+        if self._tray is not None:
+            return
+        try:
+            png = _resource_path("assets/icon_square.png")
+            ico = _resource_path("assets/icon.ico")
+            # 托盘回调来自 AppKit / Win32 线程，统一切回 Tk 主线程执行
+            self._tray = TrayIcon(
+                on_show=lambda: self.root.after(0, self._restore_window),
+                on_quit=lambda: self.root.after(0, self._quit_app),
+                icon_png=png, icon_ico=ico,
+            )
+            self._tray.start()
+        except Exception as e:
+            self.log.warning("托盘初始化失败（不影响主程序）: %s", e)
+
+    def _restore_window(self):
+        """从后台恢复主窗口并置前；重排关键词胶囊校正宽度。"""
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(220, lambda: self.root.attributes("-topmost", False))
+            self.root.after(80, self._reflow_all)
+        except Exception:
+            pass
+
+    def _poll_wake_signal(self):
+        """检测新实例双击 App 时留下的唤醒信号，有则恢复窗口。"""
+        try:
+            p = self._wake_signal
+            sig = open(p, "r", encoding="utf-8").read().strip() if os.path.exists(p) else ""
+            if sig and getattr(self, "_wake_sig_seen", "") != sig:
+                self._wake_sig_seen = sig
+                self._restore_window()
+                try: os.remove(p)
+                except Exception: pass
+        except Exception:
+            pass
+        try:
+            self.root.after(400, self._poll_wake_signal)
+        except Exception:
+            pass
+
     def _on_close(self):
-        # 退出前保存窗口大小/位置（v2.12.13）
+        """点窗口关闭按钮：只隐藏窗口，进程与后台任务继续运行。"""
         try:
             self._remember_geometry()
+        except Exception:
+            pass
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+        self.log.info("主窗口已隐藏，程序在后台运行（托盘菜单可恢复/退出）")
+
+    def _quit_app(self):
+        """托盘菜单「退出程序」：真正清理并退出进程。"""
+        try:
+            self._remember_geometry()
+        except Exception:
+            pass
+        try:
+            if self._tray is not None:
+                self._tray.stop()
         except Exception:
             pass
         try:
@@ -3536,6 +3610,16 @@ _MUTEX_HANDLE = None
 _LOCK_FH = None  # macOS/Linux flock 句柄（保持引用防止 GC 释放锁）
 
 
+def _write_wake_signal():
+    """v2.12.49：已有实例在后台隐藏运行时，双击 App / exe 唤醒其窗口。"""
+    try:
+        from .config import config_dir
+        p = config_dir() / "tray_wake.signal"
+        p.write_text(f"{time.time()}", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _ensure_single_instance():
     if os.name != "nt":
         # macOS / Linux：config 目录独占锁文件，锁不到 = 已有实例在跑
@@ -3547,7 +3631,8 @@ def _ensure_single_instance():
             try:
                 fcntl.flock(_LOCK_FH, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except (OSError, IOError):
-                sys.exit(0)  # 已有实例：静默退出
+                _write_wake_signal()  # 唤醒已在后台运行的旧实例
+                sys.exit(0)
         except ImportError:
             pass
         except Exception:
@@ -3559,6 +3644,7 @@ def _ensure_single_instance():
         ERROR_ALREADY_EXISTS = 183
         handle = kernel32.CreateMutexW(None, False, _MUTEX_NAME)
         if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            _write_wake_signal()
             _focus_existing_window()
             sys.exit(0)
         global _MUTEX_HANDLE
